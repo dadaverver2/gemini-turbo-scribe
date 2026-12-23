@@ -44,7 +44,7 @@ export class EditorActionService {
     }
 
     const key = settings.summaryFrontmatterKey || "summary";
-    await this.app.fileManager.processFrontMatter(file, (fm) => {
+    await this.app.fileManager.processFrontMatter(file, (fm: Record<string, unknown>) => {
       fm[key] = summary;
     });
     new Notice(`Summary saved to frontmatter "${key}".`);
