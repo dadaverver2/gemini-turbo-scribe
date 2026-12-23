@@ -9,7 +9,7 @@ export class GeminiTurboSettingTab extends PluginSettingTab {
   display(): void {
     const { containerEl } = this;
     containerEl.empty();
-    new Setting(containerEl).setName("Gemini Turbo Scribe — Settings").setHeading();
+    new Setting(containerEl).setName("Connection").setHeading();
 
     // API Key
     new Setting(containerEl)
@@ -34,8 +34,7 @@ export class GeminiTurboSettingTab extends PluginSettingTab {
               this.plugin.settings.cachedModels = models;
               await this.plugin.saveSettings();
               this.plugin.refreshViewModels();
-              new Notice(`Loaded ${models.length} Gemini models.`);
-              this.display();
+              new Notice(`Loaded ${models.length} Gemini models. Reopen settings to see updated dropdowns.`);
             }
           } catch (e) {
             new Notice(`Failed to load models: ${e instanceof Error ? e.message : String(e)}`);
