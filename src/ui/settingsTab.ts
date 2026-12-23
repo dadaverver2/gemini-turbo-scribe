@@ -9,7 +9,7 @@ export class GeminiTurboSettingTab extends PluginSettingTab {
   display(): void {
     const { containerEl } = this;
     containerEl.empty();
-    containerEl.createEl("h2", { text: "Gemini Turbo Scribe — Settings" });
+    new Setting(containerEl).setName("Gemini Turbo Scribe — Settings").setHeading();
 
     // API Key
     new Setting(containerEl)
@@ -45,7 +45,7 @@ export class GeminiTurboSettingTab extends PluginSettingTab {
         })
       );
 
-    containerEl.createEl("h3", { text: "Models per Role" });
+    new Setting(containerEl).setName("Models per Role").setHeading();
 
     const modelOptions = (includeImage: boolean) => {
       const map: Record<string, string> = {};
@@ -104,7 +104,7 @@ export class GeminiTurboSettingTab extends PluginSettingTab {
           })
       );
 
-    containerEl.createEl("h3", { text: "Token & Request Efficiency" });
+    new Setting(containerEl).setName("Token & Request Efficiency").setHeading();
 
     new Setting(containerEl)
       .setName("Max History Tokens (Compaction Threshold)")
@@ -168,7 +168,7 @@ export class GeminiTurboSettingTab extends PluginSettingTab {
           })
       );
 
-    containerEl.createEl("h3", { text: "Features & Vault" });
+    new Setting(containerEl).setName("Features & Vault").setHeading();
 
     new Setting(containerEl)
       .setName("User Name")
