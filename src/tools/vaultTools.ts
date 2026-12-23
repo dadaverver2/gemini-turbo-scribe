@@ -1,0 +1,538 @@
+import { App, MarkdownView, TFile, TFolder, normalizePath } from "obsidian";
+import { ToolEngine } from "./toolEngine";
+
+function globToRegex(pattern: string): RegExp {
+  const escaped = pattern
+    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+    .replace(/\*/g, ".*")
+    .replace(/\?/g, ".");
+  return new RegExp(escaped, "i");
+}
+
+async function ensureFolderExists(app: App, folderPath: string): Promise<void> {
+  const norm = normalizePath(folderPath);
+  if (!norm || norm === ".") return;
+  const parts = norm.split("/");
+  let current = "";
+  for (const part of parts) {
+    current = current ? `${current}/${part}` : part;
+    if (!app.vault.getAbstractFileByPath(current)) {
+      await app.vault.createFolder(current);
+    }
+  }
+}
+
+export function registerVaultTools(
+  engine: ToolEngine,
+  app: App,
+  getHistoryFolder: () => string
+): void {
+  // 1. read_files (batch read up to 15 files in one tool call)
+  engine.register({
+    isWrite: false,
+    declaration: {
+      name: "read_files",
+      description:
+        "Read 1 to 15 vault notes in one call. Prefer this over multiple single reads. Supports line range and char cap.",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          paths: {
+            type: "ARRAY",
+            items: { type: "STRING" },
+            description: "Vault-relative file paths (e.g. ['5GWIA/Biologie/Thema 3.md'])."
+          },
+          start_line: { type: "INTEGER", description: "Optional 1-indexed start line." },
+          end_line: { type: "INTEGER", description: "Optional 1-indexed end line." },
+          max_chars_per_file: {
+            type: "INTEGER",
+            description: "Max chars per file (default 8000)."
+          }
+        },
+        required: ["paths"]
+      }
+    },
+    execute: async (args) => {
+      const paths = (Array.isArray(args.paths) ? args.paths : []).slice(0, 15).map(String);
+      const startLine = typeof args.start_line === "number" ? Math.max(1, args.start_line) : undefined;
+      const endLine = typeof args.end_line === "number" ? Math.max(1, args.end_line) : undefined;
+      const maxChars =
+        typeof args.max_chars_per_file === "number" ? Math.max(200, args.max_chars_per_file) : 8000;
+
+      const results = await Promise.all(
+        paths.map(async (rawPath) => {
+          const path = normalizePath(rawPath);
+          const file = app.vault.getAbstractFileByPath(path);
+          if (!(file instanceof TFile)) {
+            return { path, error: "File not found" };
+          }
+          let content = await app.vault.cachedRead(file);
+          const totalLines = content.split("\n").length;
+          if (startLine !== undefined || endLine !== undefined) {
+            const lines = content.split("\n");
+            const s = (startLine ?? 1) - 1;
+            const e = endLine ?? lines.length;
+            content = lines.slice(s, e).join("\n");
+          }
+          let truncated = false;
+          if (content.length > maxChars) {
+            content = content.slice(0, maxChars) + `\n...[truncated at ${maxChars} chars]`;
+            truncated = true;
+          }
+          return { path, totalLines, truncated, content };
+        })
+      );
+      return { files: results };
+    }
+  });
+
+  // 2. search_vault (unified filename + content + tag search, zero API cost)
+  engine.register({
+    isWrite: false,
+    declaration: {
+      name: "search_vault",
+      description:
+        "Fast local search across vault filenames, note contents, and tags. Returns compact matches + line snippets.",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          query: { type: "STRING", description: "Text or regex to search inside note bodies." },
+          path_pattern: { type: "STRING", description: "Glob for file path/name (e.g. '*Biologie*')." },
+          folder: { type: "STRING", description: "Restrict search to this folder." },
+          tag: { type: "STRING", description: "Filter by tag (with or without #)." },
+          max_results: { type: "INTEGER", description: "Max files to return (default 15)." }
+        }
+      }
+    },
+    execute: async (args) => {
+      const query = typeof args.query === "string" ? args.query.trim() : "";
+      const pathPattern = typeof args.path_pattern === "string" ? args.path_pattern.trim() : "";
+      const folder = typeof args.folder === "string" ? normalizePath(args.folder.trim()) : "";
+      const tag = typeof args.tag === "string" ? args.tag.trim().replace(/^#/, "").toLowerCase() : "";
+      const maxResults = typeof args.max_results === "number" ? Math.min(40, Math.max(1, args.max_results)) : 15;
+
+      const pathRegex = pathPattern ? globToRegex(pathPattern) : null;
+      let queryRegex: RegExp | null = null;
+      if (query) {
+        try {
+          queryRegex = new RegExp(query, "i");
+        } catch {
+          queryRegex = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+        }
+      }
+
+      let files = app.vault.getMarkdownFiles();
+      if (folder) {
+        const prefix = folder.endsWith("/") ? folder : `${folder}/`;
+        files = files.filter((f) => f.path.startsWith(prefix) || f.path === folder);
+      }
+      if (pathRegex) {
+        files = files.filter((f) => pathRegex.test(f.path));
+      }
+      if (tag) {
+        files = files.filter((f) => {
+          const cache = app.metadataCache.getFileCache(f);
+          const inlineTags = (cache?.tags ?? []).map((t) => t.tag.replace(/^#/, "").toLowerCase());
+          const fmTagsRaw = cache?.frontmatter?.tags;
+          const fmTags = Array.isArray(fmTagsRaw)
+            ? fmTagsRaw.map((t) => String(t).replace(/^#/, "").toLowerCase())
+            : typeof fmTagsRaw === "string"
+              ? fmTagsRaw.split(",").map((t) => t.trim().replace(/^#/, "").toLowerCase())
+              : [];
+          return inlineTags.includes(tag) || fmTags.includes(tag);
+        });
+      }
+
+      if (!queryRegex) {
+        return {
+          totalMatched: files.length,
+          matches: files.slice(0, maxResults).map((f) => ({ path: f.path, size: f.stat.size }))
+        };
+      }
+
+      const matches: Array<{ path: string; snippets: Array<{ line: number; text: string }> }> = [];
+      // Parallel batch read in chunks of 25
+      for (let i = 0; i < files.length && matches.length < maxResults; i += 25) {
+        const chunk = files.slice(i, i + 25);
+        const chunkRes = await Promise.all(
+          chunk.map(async (f) => {
+            const text = await app.vault.cachedRead(f);
+            if (!queryRegex!.test(text)) return null;
+            const lines = text.split("\n");
+            const snippets: Array<{ line: number; text: string }> = [];
+            for (let ln = 0; ln < lines.length; ln++) {
+              if (queryRegex!.test(lines[ln])) {
+                snippets.push({ line: ln + 1, text: lines[ln].slice(0, 180) });
+                if (snippets.length >= 3) break;
+              }
+            }
+            return { path: f.path, snippets };
+          })
+        );
+        for (const r of chunkRes) {
+          if (r && matches.length < maxResults) matches.push(r);
+        }
+      }
+
+      return { totalReturned: matches.length, matches };
+    }
+  });
+
+  // 3. get_vault_map (compact folder/file structure + optional metadata links)
+  engine.register({
+    isWrite: false,
+    declaration: {
+      name: "get_vault_map",
+      description:
+        "List files and subfolders in a folder (or vault root). Optionally includes [[WikiLinks]] from cache.",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          folder: { type: "STRING", description: "Folder path (omit or '' for root)." },
+          depth: { type: "INTEGER", description: "Max recursion depth (default 2, max 5)." },
+          include_links: { type: "BOOLEAN", description: "Include outgoing WikiLinks per note." }
+        }
+      }
+    },
+    execute: async (args) => {
+      const folderPath = typeof args.folder === "string" ? normalizePath(args.folder.trim()) : "";
+      const maxDepth = typeof args.depth === "number" ? Math.min(5, Math.max(1, args.depth)) : 2;
+      const includeLinks = Boolean(args.include_links);
+
+      const root = folderPath ? app.vault.getAbstractFileByPath(folderPath) : app.vault.getRoot();
+      if (!(root instanceof TFolder)) {
+        throw new Error(`Folder not found: ${folderPath}`);
+      }
+
+      const entries: Array<{ path: string; type: "folder" | "file"; links?: string[] }> = [];
+      const walk = (dir: TFolder, currentDepth: number) => {
+        for (const child of dir.children) {
+          if (entries.length >= 250) return;
+          if (child instanceof TFolder) {
+            entries.push({ path: child.path, type: "folder" });
+            if (currentDepth < maxDepth) {
+              walk(child, currentDepth + 1);
+            }
+          } else if (child instanceof TFile) {
+            const item: { path: string; type: "file"; links?: string[] } = {
+              path: child.path,
+              type: "file"
+            };
+            if (includeLinks && child.extension === "md") {
+              const cache = app.metadataCache.getFileCache(child);
+              const links = (cache?.links ?? []).map((l) => l.link);
+              if (links.length > 0) item.links = Array.from(new Set(links)).slice(0, 15);
+            }
+            entries.push(item);
+          }
+        }
+      };
+      walk(root, 1);
+      return { folder: folderPath || "/", count: entries.length, entries };
+    }
+  });
+
+  // 4. edit_file (targeted search & replace — huge output-token saver!)
+  engine.register({
+    isWrite: true,
+    getLockKeys: (args) => (typeof args.path === "string" ? [normalizePath(args.path)] : []),
+    declaration: {
+      name: "edit_file",
+      description:
+        "Apply targeted search-and-replace edits to an existing note. Much cheaper than write_file for partial updates.",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          path: { type: "STRING", description: "Path to the note." },
+          edits: {
+            type: "ARRAY",
+            items: {
+              type: "OBJECT",
+              properties: {
+                target: { type: "STRING", description: "Exact existing text to replace." },
+                replacement: { type: "STRING", description: "New text." }
+              },
+              required: ["target", "replacement"]
+            }
+          }
+        },
+        required: ["path", "edits"]
+      }
+    },
+    execute: async (args) => {
+      const path = normalizePath(String(args.path ?? ""));
+      const file = app.vault.getAbstractFileByPath(path);
+      if (!(file instanceof TFile)) throw new Error(`File not found: ${path}`);
+      const edits = Array.isArray(args.edits) ? args.edits : [];
+      if (edits.length === 0) throw new Error("edits array is empty");
+
+      let content = await app.vault.read(file);
+      let applied = 0;
+      for (const e of edits) {
+        const target = String((e as any).target ?? "");
+        const replacement = String((e as any).replacement ?? "");
+        if (!target || !content.includes(target)) {
+          throw new Error(`Target text not found in ${path}: ${target.slice(0, 60)}`);
+        }
+        content = content.replace(target, replacement);
+        applied++;
+      }
+      await app.vault.modify(file, content);
+      return { path, appliedEdits: applied };
+    }
+  });
+
+  // 5. write_file
+  engine.register({
+    isWrite: true,
+    getLockKeys: (args) => (typeof args.path === "string" ? [normalizePath(args.path)] : []),
+    declaration: {
+      name: "write_file",
+      description: "Create a new note or overwrite an existing note.",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          path: { type: "STRING", description: "Vault-relative file path." },
+          content: { type: "STRING", description: "Full markdown content." },
+          overwrite: { type: "BOOLEAN", description: "Allow overwriting existing file (default true)." }
+        },
+        required: ["path", "content"]
+      }
+    },
+    execute: async (args) => {
+      const path = normalizePath(String(args.path ?? ""));
+      const content = String(args.content ?? "");
+      const overwrite = args.overwrite !== false;
+      const existing = app.vault.getAbstractFileByPath(path);
+
+      if (existing instanceof TFile) {
+        if (!overwrite) throw new Error(`File already exists: ${path}`);
+        await app.vault.modify(existing, content);
+        return { path, action: "updated", chars: content.length };
+      }
+
+      const parent = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+      if (parent) await ensureFolderExists(app, parent);
+      await app.vault.create(path, content);
+      return { path, action: "created", chars: content.length };
+    }
+  });
+
+  // 6. append_content
+  engine.register({
+    isWrite: true,
+    getLockKeys: (args) => (typeof args.path === "string" ? [normalizePath(args.path)] : []),
+    declaration: {
+      name: "append_content",
+      description: "Append content to the end of a note (or under a specific markdown heading).",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          path: { type: "STRING", description: "Path to the note." },
+          content: { type: "STRING", description: "Markdown text to append." },
+          heading: { type: "STRING", description: "Optional heading text to insert under." }
+        },
+        required: ["path", "content"]
+      }
+    },
+    execute: async (args) => {
+      const path = normalizePath(String(args.path ?? ""));
+      const file = app.vault.getAbstractFileByPath(path);
+      if (!(file instanceof TFile)) throw new Error(`File not found: ${path}`);
+      const addition = String(args.content ?? "");
+      const heading = typeof args.heading === "string" ? args.heading.trim() : "";
+
+      const current = await app.vault.read(file);
+      let updated: string;
+      if (!heading) {
+        updated = current.endsWith("\n") ? `${current}${addition}` : `${current}\n${addition}`;
+      } else {
+        const lines = current.split("\n");
+        const idx = lines.findIndex((l) => l.trim().replace(/^#+\s*/, "") === heading.replace(/^#+\s*/, ""));
+        if (idx === -1) {
+          updated = `${current}\n\n## ${heading}\n${addition}`;
+        } else {
+          lines.splice(idx + 1, 0, addition);
+          updated = lines.join("\n");
+        }
+      }
+      await app.vault.modify(file, updated);
+      return { path, appendedChars: addition.length };
+    }
+  });
+
+  // 7. manage_files (batch create_folder, move, delete in ONE call)
+  engine.register({
+    isWrite: true,
+    getLockKeys: (args) => {
+      const ops = Array.isArray(args.operations) ? args.operations : [];
+      const keys: string[] = [];
+      for (const op of ops) {
+        if ((op as any)?.path) keys.push(normalizePath(String((op as any).path)));
+        if ((op as any)?.new_path) keys.push(normalizePath(String((op as any).new_path)));
+      }
+      return keys;
+    },
+    declaration: {
+      name: "manage_files",
+      description: "Batch create_folder, move/rename, or delete files/folders in one call.",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          operations: {
+            type: "ARRAY",
+            items: {
+              type: "OBJECT",
+              properties: {
+                action: { type: "STRING", enum: ["create_folder", "move", "delete"] },
+                path: { type: "STRING" },
+                new_path: { type: "STRING", description: "Required for move." }
+              },
+              required: ["action", "path"]
+            }
+          }
+        },
+        required: ["operations"]
+      }
+    },
+    execute: async (args) => {
+      const ops = Array.isArray(args.operations) ? args.operations : [];
+      const outcomes: Array<Record<string, unknown>> = [];
+      for (const rawOp of ops) {
+        const op = rawOp as { action: string; path: string; new_path?: string };
+        const path = normalizePath(String(op.path ?? ""));
+        try {
+          if (op.action === "create_folder") {
+            await ensureFolderExists(app, path);
+            outcomes.push({ action: "create_folder", path, ok: true });
+          } else if (op.action === "move") {
+            const target = app.vault.getAbstractFileByPath(path);
+            if (!target) throw new Error(`Not found: ${path}`);
+            const newPath = normalizePath(String(op.new_path ?? ""));
+            const parent = newPath.includes("/") ? newPath.slice(0, newPath.lastIndexOf("/")) : "";
+            if (parent) await ensureFolderExists(app, parent);
+            await app.fileManager.renameFile(target, newPath);
+            outcomes.push({ action: "move", path, new_path: newPath, ok: true });
+          } else if (op.action === "delete") {
+            const target = app.vault.getAbstractFileByPath(path);
+            if (!target) throw new Error(`Not found: ${path}`);
+            await app.fileManager.trashFile(target);
+            outcomes.push({ action: "delete", path, ok: true });
+          } else {
+            outcomes.push({ action: op.action, path, ok: false, error: "Unknown action" });
+          }
+        } catch (err) {
+          outcomes.push({
+            action: op.action,
+            path,
+            ok: false,
+            error: err instanceof Error ? err.message : String(err)
+          });
+        }
+      }
+      return { results: outcomes };
+    }
+  });
+
+  // 8. update_frontmatter
+  engine.register({
+    isWrite: true,
+    getLockKeys: (args) => (typeof args.path === "string" ? [normalizePath(args.path)] : []),
+    declaration: {
+      name: "update_frontmatter",
+      description: "Update or remove YAML frontmatter keys in a note.",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          path: { type: "STRING" },
+          updates: { type: "OBJECT", description: "Key-value pairs to set." },
+          remove: { type: "ARRAY", items: { type: "STRING" }, description: "Keys to delete." }
+        },
+        required: ["path"]
+      }
+    },
+    execute: async (args) => {
+      const path = normalizePath(String(args.path ?? ""));
+      const file = app.vault.getAbstractFileByPath(path);
+      if (!(file instanceof TFile)) throw new Error(`File not found: ${path}`);
+      const updates = (args.updates as Record<string, unknown>) ?? {};
+      const remove = Array.isArray(args.remove) ? args.remove.map(String) : [];
+
+      await app.fileManager.processFrontMatter(file, (fm) => {
+        for (const [k, v] of Object.entries(updates)) {
+          fm[k] = v;
+        }
+        for (const k of remove) {
+          delete fm[k];
+        }
+      });
+      return { path, updatedKeys: Object.keys(updates), removedKeys: remove };
+    }
+  });
+
+  // 9. get_workspace_state
+  engine.register({
+    isWrite: false,
+    declaration: {
+      name: "get_workspace_state",
+      description: "Get currently active note path, selected text, and open tabs.",
+      parameters: { type: "OBJECT", properties: {} }
+    },
+    execute: async () => {
+      const activeFile = app.workspace.getActiveFile();
+      const view = app.workspace.getActiveViewOfType(MarkdownView);
+      const selection = view?.editor?.getSelection() || "";
+      const openFiles: string[] = [];
+      app.workspace.iterateAllLeaves((leaf) => {
+        const file = (leaf.view as any)?.file;
+        if (file instanceof TFile && !openFiles.includes(file.path)) {
+          openFiles.push(file.path);
+        }
+      });
+      return {
+        activeFile: activeFile?.path ?? null,
+        selection: selection ? selection.slice(0, 2000) : null,
+        openFiles: openFiles.slice(0, 15)
+      };
+    }
+  });
+
+  // 10. memory (read/update persistent vault memory)
+  engine.register({
+    isWrite: false,
+    getLockKeys: () => ["__memory__"],
+    declaration: {
+      name: "memory",
+      description: "Read or update persistent user/vault memory stored in memory.md.",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          action: { type: "STRING", enum: ["read", "update"] },
+          content: { type: "STRING", description: "New memory content when action='update'." }
+        },
+        required: ["action"]
+      }
+    },
+    execute: async (args) => {
+      const folder = normalizePath(getHistoryFolder() || "gemini-turbo-scribe");
+      const memPath = normalizePath(`${folder}/memory.md`);
+      const action = String(args.action ?? "read");
+
+      if (action === "read") {
+        const f = app.vault.getAbstractFileByPath(memPath);
+        if (!(f instanceof TFile)) return { exists: false, content: "" };
+        return { exists: true, content: await app.vault.cachedRead(f) };
+      }
+
+      const content = String(args.content ?? "");
+      await ensureFolderExists(app, folder);
+      const existing = app.vault.getAbstractFileByPath(memPath);
+      if (existing instanceof TFile) {
+        await app.vault.modify(existing, content);
+      } else {
+        await app.vault.create(memPath, content);
+      }
+      return { updated: true, path: memPath };
+    }
+  });
+}

@@ -1,0 +1,348 @@
+import { ItemView, MarkdownRenderer, Notice, TFile, WorkspaceLeaf } from "obsidian";
+import { AgentRunner } from "../services/agentRunner";
+import { ChatTranscriptEntry, SessionService } from "../services/sessionService";
+import { GeminiContent, GeminiTurboSettings, ToolCallItem, ToolExecutionResult, UsageStats } from "../types";
+import { BatchWriteConfirmModal, FileSuggestModal } from "./modals";
+
+export const VIEW_TYPE_TURBO_AGENT = "gemini-turbo-agent-view";
+
+export class TurboAgentView extends ItemView {
+  private history: GeminiContent[] = [];
+  private transcript: ChatTranscriptEntry[] = [];
+  private attachedPaths = new Set<string>();
+  private includeActiveNote = false;
+  private selectedCustomPrompt = "";
+  private sessionId = `gts_${Date.now()}`;
+  private sessionTitle = "";
+  private abortController: AbortController | null = null;
+  private totalStats: UsageStats = {
+    promptTokens: 0,
+    cachedTokens: 0,
+    outputTokens: 0,
+    requests: 0,
+    toolCalls: 0,
+    parallelBatchesSaved: 0
+  };
+
+  private messagesEl!: HTMLElement;
+  private statsEl!: HTMLElement;
+  private chipsEl!: HTMLElement;
+  private inputEl!: HTMLTextAreaElement;
+  private sendBtn!: HTMLButtonElement;
+  private stopBtn!: HTMLButtonElement;
+  private modelSelect!: HTMLSelectElement;
+
+  constructor(
+    leaf: WorkspaceLeaf,
+    private runner: AgentRunner,
+    private sessionService: SessionService,
+    private getSettings: () => GeminiTurboSettings,
+    private onSaveSettings: (patch: Partial<GeminiTurboSettings>) => Promise<void>
+  ) {
+    super(leaf);
+  }
+
+  getViewType(): string {
+    return VIEW_TYPE_TURBO_AGENT;
+  }
+
+  getDisplayText(): string {
+    return "Gemini Turbo";
+  }
+
+  getIcon(): string {
+    return "zap";
+  }
+
+  async onOpen(): Promise<void> {
+    const root = this.containerEl.children[1] as HTMLElement;
+    root.empty();
+    root.addClass("gts-view");
+
+    // Header
+    const header = root.createDiv({ cls: "gts-header" });
+    const titleRow = header.createDiv({ cls: "gts-header-row" });
+    titleRow.createSpan({ text: "Gemini Turbo", cls: "gts-title" });
+
+    const actions = titleRow.createDiv({ cls: "gts-header-actions" });
+    this.modelSelect = actions.createEl("select", { cls: "gts-model-select" });
+    this.populateModels();
+    this.modelSelect.addEventListener("change", async () => {
+      const settings = this.getSettings();
+      await this.onSaveSettings({
+        models: { ...settings.models, chat: this.modelSelect.value }
+      });
+    });
+
+    const newBtn = actions.createEl("button", { text: "New", cls: "gts-btn-small" });
+    newBtn.addEventListener("click", () => this.resetSession());
+
+    // Stats HUD
+    this.statsEl = header.createDiv({ cls: "gts-stats-bar" });
+    this.renderStats();
+
+    // Messages
+    this.messagesEl = root.createDiv({ cls: "gts-messages" });
+    this.renderEmptyState();
+
+    // Context chips
+    this.chipsEl = root.createDiv({ cls: "gts-chips-bar" });
+    this.renderChips();
+
+    // Composer
+    const composer = root.createDiv({ cls: "gts-composer" });
+    this.inputEl = composer.createEl("textarea", {
+      cls: "gts-input",
+      attr: { placeholder: "Ask anything... (Enter to send, Shift+Enter for newline)", rows: "3" }
+    });
+    this.inputEl.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        void this.handleSend();
+      }
+    });
+
+    const btnRow = composer.createDiv({ cls: "gts-composer-actions" });
+    const attachBtn = btnRow.createEl("button", { text: "+ Attach", cls: "gts-btn-small" });
+    attachBtn.addEventListener("click", () => {
+      new FileSuggestModal(this.app, (file) => {
+        this.attachedPaths.add(file.path);
+        this.renderChips();
+      }).open();
+    });
+
+    const rightBtns = btnRow.createDiv({ cls: "gts-composer-right" });
+    this.stopBtn = rightBtns.createEl("button", { text: "Stop", cls: "gts-btn-small gts-hidden" });
+    this.stopBtn.addEventListener("click", () => this.abortController?.abort());
+
+    this.sendBtn = rightBtns.createEl("button", { text: "Send", cls: "mod-cta gts-btn-small" });
+    this.sendBtn.addEventListener("click", () => void this.handleSend());
+  }
+
+  public populateModels(): void {
+    if (!this.modelSelect) return;
+    const settings = this.getSettings();
+    this.modelSelect.empty();
+    for (const m of settings.cachedModels) {
+      if (m.supportsImage) continue;
+      const opt = this.modelSelect.createEl("option", { value: m.id, text: m.label });
+      if (m.id === settings.models.chat) opt.selected = true;
+    }
+  }
+
+  public resetSession(): void {
+    this.abortController?.abort();
+    this.history = [];
+    this.transcript = [];
+    this.attachedPaths.clear();
+    this.sessionId = `gts_${Date.now()}`;
+    this.sessionTitle = "";
+    this.totalStats = {
+      promptTokens: 0,
+      cachedTokens: 0,
+      outputTokens: 0,
+      requests: 0,
+      toolCalls: 0,
+      parallelBatchesSaved: 0
+    };
+    this.messagesEl.empty();
+    this.renderEmptyState();
+    this.renderStats();
+    this.renderChips();
+  }
+
+  public showExternalAnswer(question: string, answer: string): void {
+    if (this.transcript.length === 0) this.messagesEl.empty();
+    this.appendMessageBubble("user", question);
+    const modelBody = this.appendMessageBubble("model", "");
+    void MarkdownRenderer.render(this.app, answer, modelBody, "", this);
+    this.transcript.push(
+      { role: "user", text: question, timestamp: new Date().toISOString() },
+      { role: "model", text: answer, timestamp: new Date().toISOString() }
+    );
+  }
+
+  private renderEmptyState(): void {
+    const empty = this.messagesEl.createDiv({ cls: "gts-empty" });
+    empty.createEl("p", {
+      text: "Parallel tool calling & smart context compaction active."
+    });
+    empty.createEl("p", {
+      cls: "gts-empty-sub",
+      text: "Reads multiple notes concurrently, uses diff edits, and prunes stale tool outputs automatically."
+    });
+  }
+
+  private renderStats(): void {
+    if (!this.statsEl) return;
+    if (!this.getSettings().showTokenUsage) {
+      this.statsEl.style.display = "none";
+      return;
+    }
+    this.statsEl.style.display = "flex";
+    const s = this.totalStats;
+    this.statsEl.setText(
+      `Req: ${s.requests} | In: ${s.promptTokens.toLocaleString()} (Cached: ${s.cachedTokens.toLocaleString()}) | Out: ${s.outputTokens.toLocaleString()} | Parallel saved: ${s.parallelBatchesSaved}`
+    );
+  }
+
+  private renderChips(): void {
+    if (!this.chipsEl) return;
+    this.chipsEl.empty();
+
+    const activeBtn = this.chipsEl.createEl("button", {
+      text: this.includeActiveNote ? "Active note: ON" : "Active note: OFF",
+      cls: `gts-chip ${this.includeActiveNote ? "is-active" : ""}`
+    });
+    activeBtn.addEventListener("click", () => {
+      this.includeActiveNote = !this.includeActiveNote;
+      this.renderChips();
+    });
+
+    for (const p of this.attachedPaths) {
+      const chip = this.chipsEl.createEl("span", { cls: "gts-chip is-active" });
+      chip.createSpan({ text: p.split("/").pop() || p });
+      const x = chip.createSpan({ text: " ×", cls: "gts-chip-x" });
+      x.addEventListener("click", () => {
+        this.attachedPaths.delete(p);
+        this.renderChips();
+      });
+    }
+  }
+
+  private appendMessageBubble(role: "user" | "model", text: string): HTMLElement {
+    const wrapper = this.messagesEl.createDiv({ cls: `gts-msg gts-msg-${role}` });
+    const body = wrapper.createDiv({ cls: "gts-msg-body" });
+    if (text) body.setText(text);
+    this.messagesEl.scrollTop = this.messagesEl.scrollHeight;
+    return body;
+  }
+
+  private async handleSend(): Promise<void> {
+    const text = this.inputEl.value.trim();
+    if (!text || this.abortController) return;
+
+    if (this.transcript.length === 0) {
+      this.messagesEl.empty();
+      this.sessionTitle = text.slice(0, 50);
+    }
+
+    this.inputEl.value = "";
+    this.appendMessageBubble("user", text);
+
+    const attached = Array.from(this.attachedPaths);
+    if (this.includeActiveNote) {
+      const active = this.app.workspace.getActiveFile();
+      if (active instanceof TFile && !attached.includes(active.path)) {
+        attached.unshift(active.path);
+      }
+    }
+
+    const modelWrap = this.messagesEl.createDiv({ cls: "gts-msg gts-msg-model" });
+    const thoughtsDetails = modelWrap.createEl("details", { cls: "gts-thoughts gts-hidden" });
+    thoughtsDetails.createEl("summary", { text: "Reasoning" });
+    const thoughtsPre = thoughtsDetails.createDiv({ cls: "gts-thoughts-body" });
+
+    const toolsDetails = modelWrap.createEl("details", { cls: "gts-tools gts-hidden" });
+    const toolsSummary = toolsDetails.createEl("summary", { text: "Tools (0)" });
+    const toolsList = toolsDetails.createDiv({ cls: "gts-tools-list" });
+
+    const answerBody = modelWrap.createDiv({ cls: "gts-msg-body" });
+    answerBody.setText("...");
+
+    this.abortController = new AbortController();
+    this.sendBtn.disabled = true;
+    this.stopBtn.removeClass("gts-hidden");
+
+    let streamedText = "";
+    let streamedThoughts = "";
+    const turnToolResults: ToolExecutionResult[] = [];
+    const baseStats = { ...this.totalStats };
+
+    try {
+      const result = await this.runner.runTurn({
+        userMessage: text,
+        history: this.history,
+        attachedFiles: attached,
+        customInstructions: this.selectedCustomPrompt || undefined,
+        signal: this.abortController.signal,
+        confirmWrites: (calls) =>
+          new Promise<boolean>((resolve) => {
+            new BatchWriteConfirmModal(this.app, calls, resolve).open();
+          }),
+        callbacks: {
+          onThoughtDelta: (d) => {
+            thoughtsDetails.removeClass("gts-hidden");
+            streamedThoughts += d;
+            thoughtsPre.setText(streamedThoughts);
+          },
+          onTextDelta: (d) => {
+            streamedText += d;
+            answerBody.setText(streamedText);
+            this.messagesEl.scrollTop = this.messagesEl.scrollHeight;
+          },
+          onToolBatchStart: (calls: ToolCallItem[]) => {
+            toolsDetails.removeClass("gts-hidden");
+            const badge = calls.length > 1 ? `⚡ ${calls.length} parallel` : "1 call";
+            toolsSummary.setText(`Tools (${turnToolResults.length + calls.length} • ${badge})`);
+          },
+          onToolResult: (res: ToolExecutionResult) => {
+            turnToolResults.push(res);
+            const row = toolsList.createDiv({ cls: "gts-tool-row" });
+            row.setText(
+              `${res.success ? "✓" : "✗"} ${res.toolName} (${res.durationMs}ms)${res.error ? ` — ${res.error}` : ""}`
+            );
+            this.messagesEl.scrollTop = this.messagesEl.scrollHeight;
+          },
+          onUsageUpdate: (s) => {
+            this.totalStats = {
+              promptTokens: baseStats.promptTokens + s.promptTokens,
+              cachedTokens: baseStats.cachedTokens + s.cachedTokens,
+              outputTokens: baseStats.outputTokens + s.outputTokens,
+              requests: baseStats.requests + s.requests,
+              toolCalls: baseStats.toolCalls + s.toolCalls,
+              parallelBatchesSaved: baseStats.parallelBatchesSaved + s.parallelBatchesSaved
+            };
+            this.renderStats();
+          }
+        }
+      });
+
+      this.history = result.history;
+      const finalMarkdown = result.finalText || streamedText || "(No response)";
+      answerBody.empty();
+      await MarkdownRenderer.render(this.app, finalMarkdown, answerBody, "", this);
+
+      this.transcript.push(
+        { role: "user", text, timestamp: new Date().toISOString() },
+        {
+          role: "model",
+          text: finalMarkdown,
+          thoughts: result.thoughts || undefined,
+          tools: turnToolResults,
+          timestamp: new Date().toISOString()
+        }
+      );
+
+      await this.sessionService.saveSession(
+        this.sessionId,
+        this.sessionTitle,
+        this.transcript,
+        this.totalStats
+      );
+    } catch (err) {
+      if ((err as Error).name === "AbortError") {
+        answerBody.setText(streamedText ? `${streamedText}\n\n[Stopped]` : "[Stopped]");
+      } else {
+        const msg = err instanceof Error ? err.message : String(err);
+        answerBody.setText(`Error: ${msg}`);
+        new Notice(`Gemini Turbo error: ${msg}`);
+      }
+    } finally {
+      this.abortController = null;
+      this.sendBtn.disabled = false;
+      this.stopBtn.addClass("gts-hidden");
+      this.messagesEl.scrollTop = this.messagesEl.scrollHeight;
+    }
+  }
+}

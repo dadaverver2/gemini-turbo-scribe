@@ -1,0 +1,177 @@
+.gts-view {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  padding: 8px 10px;
+  gap: 8px;
+}
+
+.gts-header {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border-bottom: 1px solid var(--background-modifier-border);
+  padding-bottom: 6px;
+}
+
+.gts-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.gts-title {
+  font-weight: 600;
+  font-size: 0.95em;
+}
+
+.gts-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.gts-model-select {
+  max-width: 155px;
+  font-size: 0.8em;
+}
+
+.gts-stats-bar {
+  font-size: 0.72em;
+  color: var(--text-muted);
+  font-family: var(--font-monospace);
+}
+
+.gts-messages {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-right: 4px;
+}
+
+.gts-empty {
+  color: var(--text-muted);
+  font-size: 0.88em;
+  padding: 16px 8px;
+  text-align: center;
+}
+
+.gts-empty-sub {
+  font-size: 0.85em;
+  opacity: 0.8;
+}
+
+.gts-msg {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.gts-msg-user .gts-msg-body {
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  align-self: flex-end;
+  max-width: 92%;
+  white-space: pre-wrap;
+}
+
+.gts-msg-model .gts-msg-body {
+  padding: 4px 2px;
+  line-height: 1.5;
+}
+
+.gts-thoughts,
+.gts-tools {
+  font-size: 0.8em;
+  color: var(--text-muted);
+  background: var(--background-secondary-alt);
+  border-radius: 6px;
+  padding: 4px 8px;
+}
+
+.gts-thoughts-body {
+  white-space: pre-wrap;
+  margin-top: 4px;
+  max-height: 160px;
+  overflow-y: auto;
+}
+
+.gts-tools-list {
+  margin-top: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-family: var(--font-monospace);
+}
+
+.gts-chips-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.gts-chip {
+  font-size: 0.75em;
+  padding: 2px 8px;
+  border-radius: 12px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+  cursor: pointer;
+}
+
+.gts-chip.is-active {
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+  border-color: transparent;
+}
+
+.gts-chip-x {
+  cursor: pointer;
+  font-weight: 700;
+}
+
+.gts-composer {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border-top: 1px solid var(--background-modifier-border);
+  padding-top: 6px;
+}
+
+.gts-input {
+  width: 100%;
+  resize: vertical;
+  font-size: 0.9em;
+}
+
+.gts-composer-actions {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.gts-composer-right {
+  display: flex;
+  gap: 6px;
+}
+
+.gts-btn-small {
+  font-size: 0.8em;
+  padding: 4px 10px;
+}
+
+.gts-hidden {
+  display: none !important;
+}
+
+.gts-confirm-list {
+  max-height: 220px;
+  overflow-y: auto;
+  font-family: var(--font-monospace);
+  font-size: 0.85em;
+}
