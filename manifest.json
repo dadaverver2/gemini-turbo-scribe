@@ -1,7 +1,7 @@
 {
   "id": "gemini-turbo-scribe",
   "name": "Gemini Turbo Scribe",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "minAppVersion": "1.13.1",
   "description": "Token- & request-efficient Gemini assistant with parallel tool calling, batch/diff tools, and smart context compaction.",
   "author": "Dauwe",
