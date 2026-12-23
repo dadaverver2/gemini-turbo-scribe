@@ -123,7 +123,7 @@ export class ToolEngine {
         }
 
         try {
-          const data = await def.execute(call.args ?? {});
+          const data = await def.execute(call.args);
           const res: ToolExecutionResult = {
             toolName: call.name,
             args: call.args,
