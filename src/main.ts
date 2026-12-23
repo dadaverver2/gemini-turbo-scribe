@@ -143,7 +143,7 @@ export default class GeminiTurboPlugin extends Plugin {
       }
     }
     if (leaf) {
-      workspace.revealLeaf(leaf);
+      void workspace.revealLeaf(leaf);
       return leaf.view as TurboAgentView;
     }
     return null;
@@ -159,7 +159,7 @@ export default class GeminiTurboPlugin extends Plugin {
   }
 
   async loadSettings(): Promise<void> {
-    const data = await this.loadData();
+    const data = (await this.loadData()) as Partial<GeminiTurboSettings> | null;
     this.settings = Object.assign({}, DEFAULT_SETTINGS, data ?? {});
     if (data?.models) {
       this.settings.models = { ...DEFAULT_SETTINGS.models, ...data.models };
