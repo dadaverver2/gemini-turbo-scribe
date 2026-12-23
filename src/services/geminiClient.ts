@@ -32,6 +32,19 @@ export interface GenerateOptions {
   signal?: AbortSignal;
 }
 
+interface RawGeminiResponse {
+  candidates?: Array<{
+    content?: {
+      parts?: GeminiPart[];
+    };
+  }>;
+  usageMetadata?: {
+    promptTokenCount?: number;
+    cachedContentTokenCount?: number;
+    candidatesTokenCount?: number;
+  };
+}
+
 export class GeminiClient {
   constructor(private getApiKey: () => string) {}
 
@@ -115,7 +128,7 @@ export class GeminiClient {
     if (res.status >= 400) {
       throw new Error(`Gemini API error (${res.status}): ${res.text}`);
     }
-    return this.parseCandidate(res.json);
+    return this.parseCandidate(res.json as RawGeminiResponse);
   }
 
   async streamGenerateContent(
@@ -138,7 +151,7 @@ export class GeminiClient {
     }
 
     if (!response.body) {
-      const json = await response.json();
+      const json = (await response.json()) as RawGeminiResponse;
       return this.parseCandidate(json);
     }
 
@@ -162,7 +175,7 @@ export class GeminiClient {
       if (!payload || payload === "[DONE]") return;
 
       try {
-        const chunk = JSON.parse(payload);
+        const chunk = JSON.parse(payload) as RawGeminiResponse;
         if (chunk.usageMetadata) {
           usage = {
             promptTokenCount: chunk.usageMetadata.promptTokenCount ?? usage.promptTokenCount,
@@ -172,7 +185,7 @@ export class GeminiClient {
               chunk.usageMetadata.candidatesTokenCount ?? usage.candidatesTokenCount
           };
         }
-        const parts: GeminiPart[] = chunk.candidates?.[0]?.content?.parts ?? [];
+        const parts = chunk.candidates?.[0]?.content?.parts ?? [];
         for (const part of parts) {
           rawParts.push(part);
           if (part.thought && part.text) {
@@ -232,7 +245,8 @@ export class GeminiClient {
     if (res.status >= 400) {
       throw new Error(`Image generation error (${res.status}): ${res.text}`);
     }
-    const parts: GeminiPart[] = res.json?.candidates?.[0]?.content?.parts ?? [];
+    const resJson = res.json as RawGeminiResponse;
+    const parts = resJson.candidates?.[0]?.content?.parts ?? [];
     let imageData: { mimeType: string; data: string } | undefined;
     let text = "";
     for (const p of parts) {
@@ -248,8 +262,8 @@ export class GeminiClient {
     return { mimeType: imageData.mimeType, base64: imageData.data, text };
   }
 
-  private parseCandidate(json: any): GenerateResponse {
-    const parts: GeminiPart[] = json?.candidates?.[0]?.content?.parts ?? [];
+  private parseCandidate(json: RawGeminiResponse): GenerateResponse {
+    const parts = json.candidates?.[0]?.content?.parts ?? [];
     let text = "";
     let thoughts = "";
     const toolCalls: ToolCallItem[] = [];
@@ -267,7 +281,7 @@ export class GeminiClient {
         });
       }
     }
-    const um = json?.usageMetadata ?? {};
+    const um = json.usageMetadata ?? {};
     return {
       text,
       thoughts,
