@@ -67,9 +67,9 @@ export class TurboAgentView extends ItemView {
     const actions = titleRow.createDiv({ cls: "gts-header-actions" });
     this.modelSelect = actions.createEl("select", { cls: "gts-model-select" });
     this.populateModels();
-    this.modelSelect.addEventListener("change", async () => {
+    this.modelSelect.addEventListener("change", () => {
       const settings = this.getSettings();
-      await this.onSaveSettings({
+      void this.onSaveSettings({
         models: { ...settings.models, chat: this.modelSelect.value }
       });
     });
@@ -176,10 +176,10 @@ export class TurboAgentView extends ItemView {
   private renderStats(): void {
     if (!this.statsEl) return;
     if (!this.getSettings().showTokenUsage) {
-      this.statsEl.style.display = "none";
+      this.statsEl.addClass("gts-hidden");
       return;
     }
-    this.statsEl.style.display = "flex";
+    this.statsEl.removeClass("gts-hidden");
     const s = this.totalStats;
     this.statsEl.setText(
       `Req: ${s.requests} | In: ${s.promptTokens.toLocaleString()} (Cached: ${s.cachedTokens.toLocaleString()}) | Out: ${s.outputTokens.toLocaleString()} | Parallel saved: ${s.parallelBatchesSaved}`
@@ -200,7 +200,7 @@ export class TurboAgentView extends ItemView {
     });
 
     for (const p of this.attachedPaths) {
-      const chip = this.chipsEl.createEl("span", { cls: "gts-chip is-active" });
+      const chip = this.chipsEl.createSpan({ cls: "gts-chip is-active" });
       chip.createSpan({ text: p.split("/").pop() || p });
       const x = chip.createSpan({ text: " ×", cls: "gts-chip-x" });
       x.addEventListener("click", () => {
