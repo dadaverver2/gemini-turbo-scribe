@@ -37,6 +37,9 @@ A token- and request-efficient Gemini AI assistant for [Obsidian](https://obsidi
 ## Network & Privacy Notice
 This plugin connects directly to Google's Gemini API (`https://generativelanguage.googleapis.com`) using the API key you provide in settings. No telemetry or third-party servers are used.
 
+## Credits & Inspiration
+Inspired by [Gemini Scribe](https://github.com/allenhutchison/obsidian-gemini) by Allen Hutchison — huge shout-out for pioneering Gemini agent workflows in Obsidian! **Gemini Turbo Scribe** is a clean-room rewrite focused on parallel tool calling, batch/diff tools, and minimal token/request overhead.
+
 ## Development
 ```bash
 npm install
