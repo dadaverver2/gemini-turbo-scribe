@@ -133,7 +133,7 @@ export function registerVaultTools(
         files = files.filter((f) => {
           const cache = app.metadataCache.getFileCache(f);
           const inlineTags = (cache?.tags ?? []).map((t) => t.tag.replace(/^#/, "").toLowerCase());
-          const fmTagsRaw = cache?.frontmatter?.tags;
+          const fmTagsRaw = cache?.frontmatter?.tags as unknown;
           const fmTags = Array.isArray(fmTagsRaw)
             ? fmTagsRaw.map((t) => String(t).replace(/^#/, "").toLowerCase())
             : typeof fmTagsRaw === "string"
@@ -143,7 +143,8 @@ export function registerVaultTools(
         });
       }
 
-      if (!queryRegex) {
+      const activeQueryRegex = queryRegex;
+      if (!activeQueryRegex) {
         return {
           totalMatched: files.length,
           matches: files.slice(0, maxResults).map((f) => ({ path: f.path, size: f.stat.size }))
@@ -157,11 +158,11 @@ export function registerVaultTools(
         const chunkRes = await Promise.all(
           chunk.map(async (f) => {
             const text = await app.vault.cachedRead(f);
-            if (!queryRegex!.test(text)) return null;
+            if (!activeQueryRegex.test(text)) return null;
             const lines = text.split("\n");
             const snippets: Array<{ line: number; text: string }> = [];
             for (let ln = 0; ln < lines.length; ln++) {
-              if (queryRegex!.test(lines[ln])) {
+              if (activeQueryRegex.test(lines[ln])) {
                 snippets.push({ line: ln + 1, text: lines[ln].slice(0, 180) });
                 if (snippets.length >= 3) break;
               }
@@ -263,14 +264,16 @@ export function registerVaultTools(
       const path = normalizePath(String(args.path ?? ""));
       const file = app.vault.getAbstractFileByPath(path);
       if (!(file instanceof TFile)) throw new Error(`File not found: ${path}`);
-      const edits = Array.isArray(args.edits) ? args.edits : [];
+      const edits = Array.isArray(args.edits)
+        ? (args.edits as Array<{ target?: unknown; replacement?: unknown }>)
+        : [];
       if (edits.length === 0) throw new Error("edits array is empty");
 
       let content = await app.vault.read(file);
       let applied = 0;
       for (const e of edits) {
-        const target = String((e as any).target ?? "");
-        const replacement = String((e as any).replacement ?? "");
+        const target = typeof e.target === "string" ? e.target : "";
+        const replacement = typeof e.replacement === "string" ? e.replacement : "";
         if (!target || !content.includes(target)) {
           throw new Error(`Target text not found in ${path}: ${target.slice(0, 60)}`);
         }
@@ -365,11 +368,13 @@ export function registerVaultTools(
   engine.register({
     isWrite: true,
     getLockKeys: (args) => {
-      const ops = Array.isArray(args.operations) ? args.operations : [];
+      const ops = Array.isArray(args.operations)
+        ? (args.operations as Array<{ path?: unknown; new_path?: unknown }>)
+        : [];
       const keys: string[] = [];
       for (const op of ops) {
-        if ((op as any)?.path) keys.push(normalizePath(String((op as any).path)));
-        if ((op as any)?.new_path) keys.push(normalizePath(String((op as any).new_path)));
+        if (typeof op.path === "string" && op.path) keys.push(normalizePath(op.path));
+        if (typeof op.new_path === "string" && op.new_path) keys.push(normalizePath(op.new_path));
       }
       return keys;
     },
@@ -458,7 +463,7 @@ export function registerVaultTools(
       const updates = (args.updates as Record<string, unknown>) ?? {};
       const remove = Array.isArray(args.remove) ? args.remove.map(String) : [];
 
-      await app.fileManager.processFrontMatter(file, (fm) => {
+      await app.fileManager.processFrontMatter(file, (fm: Record<string, unknown>) => {
         for (const [k, v] of Object.entries(updates)) {
           fm[k] = v;
         }
@@ -484,9 +489,9 @@ export function registerVaultTools(
       const selection = view?.editor?.getSelection() || "";
       const openFiles: string[] = [];
       app.workspace.iterateAllLeaves((leaf) => {
-        const file = (leaf.view as any)?.file;
-        if (file instanceof TFile && !openFiles.includes(file.path)) {
-          openFiles.push(file.path);
+        const viewWithFile = leaf.view as { file?: unknown };
+        if (viewWithFile.file instanceof TFile && !openFiles.includes(viewWithFile.file.path)) {
+          openFiles.push(viewWithFile.file.path);
         }
       });
       return {
