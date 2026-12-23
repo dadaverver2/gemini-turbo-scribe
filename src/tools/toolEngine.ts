@@ -64,7 +64,7 @@ export class ToolEngine {
 
     // Track per-resource promise chains so writes to the same path never race
     const lockChains = new Map<string, Promise<void>>();
-    const results: ToolExecutionResult[] = new Array(calls.length);
+    const results = new Array<ToolExecutionResult>(calls.length);
 
     let active = 0;
     const waitQueue: Array<() => void> = [];
