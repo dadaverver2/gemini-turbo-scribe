@@ -165,8 +165,10 @@
   padding: 4px 10px;
 }
 
+.gts-view .gts-hidden,
+.gts-composer-right .gts-hidden,
 .gts-hidden {
-  display: none !important;
+  display: none;
 }
 
 .gts-confirm-list {
