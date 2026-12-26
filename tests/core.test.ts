@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { computeNextRun, isTaskDue } from "../src/services/schedulerHelpers";
 import { ToolEngine } from "../src/tools/toolEngine";
 import {
   buildCompactSystemPrompt,
@@ -171,5 +172,35 @@ describe("ContextCompactor token efficiency", () => {
     expect(estimateContentTokens(compacted)).toBeLessThanOrEqual(700);
     expect(compacted[0].parts[0].text).toBe("Original goal");
     expect(compacted[compacted.length - 1].parts[0].text).toBe("Latest answer");
+  });
+});
+
+describe("SchedulerService helpers", () => {
+  it("computes next run time with minimum 1 minute interval", () => {
+    const base = 1_000_000;
+    expect(computeNextRun(base, 60)).toBe(base + 3_600_000);
+    expect(computeNextRun(base, 0)).toBe(base + 60_000);
+  });
+
+  it("detects due vs disabled or future tasks", () => {
+    const now = 10_000_000;
+    expect(
+      isTaskDue({ id: "1", name: "t", prompt: "p", intervalMinutes: 60, enabled: false }, now)
+    ).toBe(false);
+    expect(
+      isTaskDue({ id: "2", name: "t", prompt: "p", intervalMinutes: 60, enabled: true }, now)
+    ).toBe(true);
+    expect(
+      isTaskDue(
+        { id: "3", name: "t", prompt: "p", intervalMinutes: 60, enabled: true, nextRunAt: now + 1000 },
+        now
+      )
+    ).toBe(false);
+    expect(
+      isTaskDue(
+        { id: "4", name: "t", prompt: "p", intervalMinutes: 60, enabled: true, nextRunAt: now - 1 },
+        now
+      )
+    ).toBe(true);
   });
 });
