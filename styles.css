@@ -177,3 +177,14 @@
   font-family: var(--font-monospace);
   font-size: 0.85em;
 }
+
+.gts-prompt-select {
+  width: 100%;
+  font-size: 0.8em;
+}
+
+.gts-ghost-text {
+  color: var(--text-faint);
+  opacity: 0.7;
+  pointer-events: none;
+}
