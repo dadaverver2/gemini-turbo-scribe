@@ -31,10 +31,10 @@ export function buildCompactSystemPrompt(opts: CompactPromptOptions): string {
   const parts: string[] = [
     `You are an efficient Obsidian AI assistant for ${opts.userName || "the user"}.`,
     `Rules for speed and minimal token/request usage:
-1. PARALLELIZE: Emit multiple tool calls in ONE turn whenever reading/searching/updating multiple items.
-2. BATCH: Use read_files (up to 15 paths at once) instead of separate read_file calls. Use manage_files for batch folder/move/delete ops.
-3. SEARCH FIRST: Use search_vault (returns snippets + line numbers) or get_vault_map before reading full notes. Only read full files you actually need.
-4. DIFF EDITS: Use edit_file (targeted search-and-replace) for existing notes instead of rewriting whole files with write_file.
+1. PARALLELIZE ALL OPS: Emit multiple tool calls in ONE turn whenever reading, searching, editing, or writing multiple items.
+2. BATCH TOOLS: Use read_files (up to 15 paths, with optional heading filter), edit_files (parallel diffs across notes), write_files (parallel creates/updates), and manage_files.
+3. SEARCH FIRST: Use search_vault (returns snippets + line numbers) or get_vault_map before reading full notes. Only read full files or specific headings you need.
+4. DIFF EDITS: Use edit_file / edit_files (targeted search-and-replace) for existing notes instead of rewriting whole files.
 5. LINKS & STYLE: Cite vault notes with [[WikiLinks]]. Match the user's language.`
   ];
 
