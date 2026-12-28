@@ -15,7 +15,8 @@ export class SchedulerService {
     private app: App,
     private runner: AgentRunner,
     private getSettings: () => GeminiTurboSettings,
-    private saveSettings: () => Promise<void>
+    private saveSettings: () => Promise<void>,
+    private hasApiKey: () => boolean = () => true
   ) {}
 
   async checkDueTasks(): Promise<void> {
@@ -23,7 +24,7 @@ export class SchedulerService {
     this.tickInProgress = true;
     try {
       const settings = this.getSettings();
-      if (!settings.apiKey.trim()) return;
+      if (!this.hasApiKey()) return;
       const now = Date.now();
       const dueTasks = settings.scheduledTasks.filter((t) => isTaskDue(t, now));
       for (const task of dueTasks) {
