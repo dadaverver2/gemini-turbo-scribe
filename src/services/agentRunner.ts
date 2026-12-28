@@ -2,7 +2,25 @@ import { App, TFile, normalizePath } from "obsidian";
 import { GeminiContent, GeminiPart, GeminiTurboSettings, ToolCallItem, ToolExecutionResult, UsageStats } from "../types";
 import { ToolEngine, WriteConfirmationHandler } from "../tools/toolEngine";
 import { GeminiClient } from "./geminiClient";
-import { buildCompactSystemPrompt, compactHistory } from "./contextCompactor";
+import { buildCompactSystemPrompt, compactHistory, estimateContentTokens } from "./contextCompactor";
+
+const MULTIMODAL_MIMES: Record<string, string> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  webp: "image/webp",
+  pdf: "application/pdf"
+};
+
+function arrayBufferToBase64(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf);
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
 
 export interface AgentRunCallbacks {
   onTextDelta?: (delta: string) => void;
@@ -66,26 +84,34 @@ export class AgentRunner {
       customInstructions: params.customInstructions
     });
 
-    // Build user prompt with optional lightweight @attached file contents
+    const userParts: GeminiPart[] = [];
     let fullUserText = params.userMessage;
+
     if (params.attachedFiles && params.attachedFiles.length > 0) {
-      const snippets: string[] = [];
+      const textSnippets: string[] = [];
       for (const p of params.attachedFiles.slice(0, 6)) {
         const f = this.app.vault.getAbstractFileByPath(normalizePath(p));
-        if (f instanceof TFile) {
+        if (!(f instanceof TFile)) continue;
+        const mime = MULTIMODAL_MIMES[f.extension.toLowerCase()];
+        if (mime) {
+          const buf = await this.app.vault.readBinary(f);
+          userParts.push({ inlineData: { mimeType: mime, data: arrayBufferToBase64(buf) } });
+        } else {
           const raw = await this.app.vault.cachedRead(f);
           const capped = raw.length > 6000 ? raw.slice(0, 6000) + "\n...[truncated]" : raw;
-          snippets.push(`--- ${f.path} ---\n${capped}`);
+          textSnippets.push(`--- ${f.path} ---\n${capped}`);
         }
       }
-      if (snippets.length > 0) {
-        fullUserText = `${fullUserText}\n\n[Attached Context]\n${snippets.join("\n\n")}`;
+      if (textSnippets.length > 0) {
+        fullUserText = `${fullUserText}\n\n[Attached Context]\n${textSnippets.join("\n\n")}`;
       }
     }
 
+    userParts.unshift({ text: fullUserText });
+
     const workingHistory: GeminiContent[] = [
       ...params.history,
-      { role: "user", parts: [{ text: fullUserText }] }
+      { role: "user", parts: userParts }
     ];
 
     const stats: UsageStats = {
@@ -97,7 +123,7 @@ export class AgentRunner {
       parallelBatchesSaved: 0
     };
 
-    const declarations = this.toolEngine.getDeclarations();
+    const declarations = this.toolEngine.getDeclarations(settings.toolProfile);
     let iterations = 0;
     let finalText = "";
     let allThoughts = "";
@@ -112,12 +138,36 @@ export class AgentRunner {
         maxToolOutputChars: settings.maxToolOutputChars
       });
 
+      // Optional explicit Gemini Context Caching (off by default for free-tier keys)
+      let cachedContentName: string | undefined;
+      let contentsToSend = compacted;
+      if (
+        settings.enableExplicitCaching &&
+        compacted.length > 2 &&
+        estimateContentTokens(compacted) >= settings.explicitCacheMinTokens
+      ) {
+        try {
+          const prefix = compacted.slice(0, -1);
+          cachedContentName = await this.client.createCachedContent({
+            model,
+            systemInstruction,
+            contents: prefix,
+            tools: declarations,
+            ttlSeconds: 900
+          });
+          contentsToSend = [compacted[compacted.length - 1]];
+        } catch {
+          cachedContentName = undefined;
+        }
+      }
+
       const response = await this.client.streamGenerateContent(
         {
           model,
-          contents: compacted,
-          systemInstruction,
-          tools: declarations,
+          contents: contentsToSend,
+          systemInstruction: cachedContentName ? undefined : systemInstruction,
+          tools: cachedContentName ? undefined : declarations,
+          cachedContent: cachedContentName,
           signal: params.signal
         },
         {
@@ -136,7 +186,6 @@ export class AgentRunner {
         allThoughts += (allThoughts ? "\n" : "") + response.thoughts;
       }
 
-      // Build model turn parts preserving functionCall & thoughtSignature
       const modelParts: GeminiPart[] =
         response.rawParts.length > 0
           ? response.rawParts
@@ -153,7 +202,6 @@ export class AgentRunner {
         break;
       }
 
-      // Parallel tool execution!
       stats.toolCalls += response.toolCalls.length;
       if (response.toolCalls.length > 1) {
         stats.parallelBatchesSaved += response.toolCalls.length - 1;
