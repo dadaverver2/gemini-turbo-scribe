@@ -1,8 +1,9 @@
-import { FunctionDeclaration, ToolCallItem, ToolExecutionResult } from "../types";
+import { FunctionDeclaration, ToolCallItem, ToolExecutionResult, ToolProfileMode } from "../types";
 
 export interface ToolDefinition {
   declaration: FunctionDeclaration;
   isWrite: boolean;
+  group?: "vault" | "web_media";
   /** Extracts target resource path(s) so writes to the same path serialize while different paths run in parallel. */
   getLockKeys?: (args: Record<string, unknown>) => string[];
   execute: (args: Record<string, unknown>) => Promise<unknown>;
@@ -19,8 +20,13 @@ export class ToolEngine {
     this.tools.set(tool.declaration.name, tool);
   }
 
-  getDeclarations(): FunctionDeclaration[] {
-    return Array.from(this.tools.values()).map((t) => t.declaration);
+  getDeclarations(profile: ToolProfileMode = "all"): FunctionDeclaration[] {
+    const out: FunctionDeclaration[] = [];
+    for (const t of this.tools.values()) {
+      if (profile === "vault_only" && t.group === "web_media") continue;
+      out.push(t.declaration);
+    }
+    return out;
   }
 
   /**
@@ -87,7 +93,6 @@ export class ToolEngine {
       const lockKeys =
         def?.isWrite && def.getLockKeys ? def.getLockKeys(call.args).filter(Boolean) : [];
 
-      // Wait for any prior write on the same lock key(s)
       const prevPromises = lockKeys
         .map((k) => lockChains.get(k))
         .filter((p): p is Promise<void> => Boolean(p));
