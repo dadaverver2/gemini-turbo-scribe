@@ -2,7 +2,7 @@ import { ItemView, MarkdownRenderer, Notice, TFile, WorkspaceLeaf } from "obsidi
 import { AgentRunner } from "../services/agentRunner";
 import { ChatTranscriptEntry, SessionService } from "../services/sessionService";
 import { GeminiContent, GeminiTurboSettings, ToolCallItem, ToolExecutionResult, UsageStats } from "../types";
-import { BatchWriteConfirmModal, FileSuggestModal } from "./modals";
+import { BatchWriteConfirmModal, FileSuggestModal, SessionSuggestModal } from "./modals";
 
 export const VIEW_TYPE_TURBO_AGENT = "gemini-turbo-agent-view";
 
@@ -31,6 +31,8 @@ export class TurboAgentView extends ItemView {
   private sendBtn!: HTMLButtonElement;
   private stopBtn!: HTMLButtonElement;
   private modelSelect!: HTMLSelectElement;
+  private promptSelect!: HTMLSelectElement;
+  private customPrompts: Array<{ name: string; path: string; content: string }> = [];
 
   constructor(
     leaf: WorkspaceLeaf,
@@ -77,6 +79,27 @@ export class TurboAgentView extends ItemView {
     const newBtn = actions.createEl("button", { text: "New", cls: "gts-btn-small" });
     newBtn.addEventListener("click", () => this.resetSession());
 
+    const loadBtn = actions.createEl("button", { text: "History", cls: "gts-btn-small" });
+    loadBtn.addEventListener("click", () => {
+      void (async () => {
+        const sessions = await this.sessionService.listSessions();
+        if (sessions.length === 0) {
+          new Notice("No saved agent sessions found.");
+          return;
+        }
+        new SessionSuggestModal(this.app, sessions, (file) => {
+          void this.loadSavedSession(file);
+        }).open();
+      })();
+    });
+
+    const promptRow = header.createDiv({ cls: "gts-header-row" });
+    this.promptSelect = promptRow.createEl("select", { cls: "gts-prompt-select" });
+    this.promptSelect.addEventListener("change", () => {
+      this.selectedCustomPrompt = this.promptSelect.value;
+    });
+    void this.populatePrompts();
+
     // Stats HUD
     this.statsEl = header.createDiv({ cls: "gts-stats-bar" });
     this.renderStats();
@@ -117,6 +140,39 @@ export class TurboAgentView extends ItemView {
 
     this.sendBtn = rightBtns.createEl("button", { text: "Send", cls: "mod-cta gts-btn-small" });
     this.sendBtn.addEventListener("click", () => void this.handleSend());
+  }
+
+  public async populatePrompts(): Promise<void> {
+    if (!this.promptSelect) return;
+    this.customPrompts = await this.sessionService.listCustomPrompts();
+    this.promptSelect.empty();
+    this.promptSelect.createEl("option", { value: "", text: "Default Assistant" });
+    for (const p of this.customPrompts) {
+      this.promptSelect.createEl("option", { value: p.content, text: `Prompt: ${p.name}` });
+    }
+  }
+
+  private async loadSavedSession(file: TFile): Promise<void> {
+    const entries = await this.sessionService.loadSessionEntries(file);
+    if (entries.length === 0) {
+      new Notice("Could not parse messages from that session.");
+      return;
+    }
+    this.resetSession();
+    this.sessionTitle = file.basename;
+    this.messagesEl.empty();
+    for (const entry of entries) {
+      if (entry.role === "user") {
+        this.appendMessageBubble("user", entry.text);
+        this.history.push({ role: "user", parts: [{ text: entry.text }] });
+      } else {
+        const body = this.appendMessageBubble("model", "");
+        void MarkdownRenderer.render(this.app, entry.text, body, "", this);
+        this.history.push({ role: "model", parts: [{ text: entry.text }] });
+      }
+      this.transcript.push(entry);
+    }
+    new Notice(`Loaded session: ${file.basename}`);
   }
 
   public populateModels(): void {
@@ -197,6 +253,16 @@ export class TurboAgentView extends ItemView {
     activeBtn.addEventListener("click", () => {
       this.includeActiveNote = !this.includeActiveNote;
       this.renderChips();
+    });
+
+    const settings = this.getSettings();
+    const profileBtn = this.chipsEl.createEl("button", {
+      text: settings.toolProfile === "vault_only" ? "Tools: Vault" : "Tools: All",
+      cls: `gts-chip ${settings.toolProfile === "vault_only" ? "is-active" : ""}`
+    });
+    profileBtn.addEventListener("click", () => {
+      const next = settings.toolProfile === "vault_only" ? "all" : "vault_only";
+      void this.onSaveSettings({ toolProfile: next }).then(() => this.renderChips());
     });
 
     for (const p of this.attachedPaths) {
