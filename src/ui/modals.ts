@@ -120,14 +120,18 @@ export class GenerateImageModal extends Modal {
   }
 }
 
+const ATTACHABLE_EXTENSIONS = new Set(["md", "png", "jpg", "jpeg", "webp", "pdf"]);
+
 export class FileSuggestModal extends FuzzySuggestModal<TFile> {
   constructor(app: App, private onSelectFile: (file: TFile) => void) {
     super(app);
-    this.setPlaceholder("Attach a note as context...");
+    this.setPlaceholder("Attach a note, image, or PDF...");
   }
 
   getItems(): TFile[] {
-    return this.app.vault.getMarkdownFiles();
+    return this.app.vault
+      .getFiles()
+      .filter((f) => ATTACHABLE_EXTENSIONS.has(f.extension.toLowerCase()));
   }
 
   getItemText(item: TFile): string {
@@ -136,5 +140,28 @@ export class FileSuggestModal extends FuzzySuggestModal<TFile> {
 
   onChooseItem(item: TFile): void {
     this.onSelectFile(item);
+  }
+}
+
+export class SessionSuggestModal extends FuzzySuggestModal<TFile> {
+  constructor(
+    app: App,
+    private sessions: TFile[],
+    private onSelectSession: (file: TFile) => void
+  ) {
+    super(app);
+    this.setPlaceholder("Load a past agent session...");
+  }
+
+  getItems(): TFile[] {
+    return this.sessions;
+  }
+
+  getItemText(item: TFile): string {
+    return item.basename;
+  }
+
+  onChooseItem(item: TFile): void {
+    this.onSelectSession(item);
   }
 }
