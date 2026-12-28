@@ -204,3 +204,24 @@ describe("SchedulerService helpers", () => {
     ).toBe(true);
   });
 });
+
+describe("ToolEngine modular profiles", () => {
+  it("filters web_media tools in vault_only profile", () => {
+    const engine = new ToolEngine();
+    engine.register({
+      isWrite: false,
+      group: "vault",
+      declaration: { name: "read_files", description: "r", parameters: { type: "OBJECT", properties: {} } },
+      execute: async () => ({})
+    });
+    engine.register({
+      isWrite: false,
+      group: "web_media",
+      declaration: { name: "web_search", description: "w", parameters: { type: "OBJECT", properties: {} } },
+      execute: async () => ({})
+    });
+
+    expect(engine.getDeclarations("all").map((d) => d.name)).toEqual(["read_files", "web_search"]);
+    expect(engine.getDeclarations("vault_only").map((d) => d.name)).toEqual(["read_files"]);
+  });
+});
