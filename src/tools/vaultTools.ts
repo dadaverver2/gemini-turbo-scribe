@@ -17,7 +17,14 @@ async function ensureFolderExists(app: App, folderPath: string): Promise<void> {
   for (const part of parts) {
     current = current ? `${current}/${part}` : part;
     if (!app.vault.getAbstractFileByPath(current)) {
-      await app.vault.createFolder(current);
+      try {
+        await app.vault.createFolder(current);
+      } catch {
+        // Ignore if created concurrently by a parallel operation
+        if (!app.vault.getAbstractFileByPath(current)) {
+          throw new Error(`Failed to create folder: ${current}`);
+        }
+      }
     }
   }
 }
@@ -414,7 +421,7 @@ export function registerVaultTools(
     },
     declaration: {
       name: "manage_files",
-      description: "Batch create_folder, move/rename, or delete files/folders in one call.",
+      description: "Batch create_folder, move/rename, or delete files/folders in parallel in one call.",
       parameters: {
         type: "OBJECT",
         properties: {
@@ -435,41 +442,51 @@ export function registerVaultTools(
       }
     },
     execute: async (args) => {
-      const ops = Array.isArray(args.operations) ? args.operations : [];
-      const outcomes: Array<Record<string, unknown>> = [];
-      for (const rawOp of ops) {
-        const op = rawOp as { action: string; path: string; new_path?: string };
-        const path = normalizePath(String(op.path ?? ""));
+      const ops = Array.isArray(args.operations)
+        ? (args.operations as Array<{ action?: unknown; path?: unknown; new_path?: unknown }>)
+        : [];
+
+      const runOp = async (op: { action?: unknown; path?: unknown; new_path?: unknown }) => {
+        const action = typeof op.action === "string" ? op.action : "";
+        const path = normalizePath(typeof op.path === "string" ? op.path : "");
         try {
-          if (op.action === "create_folder") {
+          if (action === "create_folder") {
             await ensureFolderExists(app, path);
-            outcomes.push({ action: "create_folder", path, ok: true });
-          } else if (op.action === "move") {
+            return { action, path, ok: true };
+          }
+          if (action === "move") {
             const target = app.vault.getAbstractFileByPath(path);
             if (!target) throw new Error(`Not found: ${path}`);
-            const newPath = normalizePath(String(op.new_path ?? ""));
+            const newPath = normalizePath(typeof op.new_path === "string" ? op.new_path : "");
             const parent = newPath.includes("/") ? newPath.slice(0, newPath.lastIndexOf("/")) : "";
             if (parent) await ensureFolderExists(app, parent);
             await app.fileManager.renameFile(target, newPath);
-            outcomes.push({ action: "move", path, new_path: newPath, ok: true });
-          } else if (op.action === "delete") {
+            return { action, path, new_path: newPath, ok: true };
+          }
+          if (action === "delete") {
             const target = app.vault.getAbstractFileByPath(path);
             if (!target) throw new Error(`Not found: ${path}`);
             await app.fileManager.trashFile(target);
-            outcomes.push({ action: "delete", path, ok: true });
-          } else {
-            outcomes.push({ action: op.action, path, ok: false, error: "Unknown action" });
+            return { action, path, ok: true };
           }
+          return { action, path, ok: false, error: "Unknown action" };
         } catch (err) {
-          outcomes.push({
-            action: op.action,
+          return {
+            action,
             path,
             ok: false,
             error: err instanceof Error ? err.message : String(err)
-          });
+          };
         }
-      }
-      return { results: outcomes };
+      };
+
+      // Phase 1: create all folders in parallel first; Phase 2: run moves & deletes in parallel
+      const folderOps = ops.filter((o) => o.action === "create_folder");
+      const otherOps = ops.filter((o) => o.action !== "create_folder");
+
+      const folderResults = await Promise.all(folderOps.map(runOp));
+      const otherResults = await Promise.all(otherOps.map(runOp));
+      return { results: [...folderResults, ...otherResults] };
     }
   });
 
@@ -743,6 +760,116 @@ export function registerVaultTools(
         }
       }
       return { matches: hits };
+    }
+  });
+
+  // 10e. append_contents (batch parallel append across multiple notes)
+  engine.register({
+    isWrite: true,
+    getLockKeys: (args) => {
+      const items = Array.isArray(args.items) ? (args.items as Array<{ path?: unknown }>) : [];
+      return items.map((i) => (typeof i.path === "string" ? normalizePath(i.path) : "")).filter(Boolean);
+    },
+    declaration: {
+      name: "append_contents",
+      description: "Append content to up to 10 notes in parallel in a single call.",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          items: {
+            type: "ARRAY",
+            items: {
+              type: "OBJECT",
+              properties: {
+                path: { type: "STRING" },
+                content: { type: "STRING" },
+                heading: { type: "STRING" }
+              },
+              required: ["path", "content"]
+            }
+          }
+        },
+        required: ["items"]
+      }
+    },
+    execute: async (args) => {
+      const items = (Array.isArray(args.items)
+        ? (args.items as Array<{ path?: unknown; content?: unknown; heading?: unknown }>)
+        : []
+      ).slice(0, 10);
+      const results = await Promise.all(
+        items.map(async (item) => {
+          const path = normalizePath(typeof item.path === "string" ? item.path : "");
+          const file = app.vault.getAbstractFileByPath(path);
+          if (!(file instanceof TFile)) return { path, ok: false, error: "File not found" };
+          const addition = typeof item.content === "string" ? item.content : "";
+          const heading = typeof item.heading === "string" ? item.heading.trim() : "";
+          const current = await app.vault.read(file);
+          let updated: string;
+          if (!heading) {
+            updated = current.endsWith("\n") ? `${current}${addition}` : `${current}\n${addition}`;
+          } else {
+            const lines = current.split("\n");
+            const idx = lines.findIndex((l) => l.trim().replace(/^#+\s*/, "") === heading.replace(/^#+\s*/, ""));
+            updated = idx === -1 ? `${current}\n\n## ${heading}\n${addition}` : (lines.splice(idx + 1, 0, addition), lines.join("\n"));
+          }
+          await app.vault.modify(file, updated);
+          return { path, ok: true, appendedChars: addition.length };
+        })
+      );
+      return { results };
+    }
+  });
+
+  // 10f. update_frontmatters (batch parallel frontmatter updates across multiple notes)
+  engine.register({
+    isWrite: true,
+    getLockKeys: (args) => {
+      const items = Array.isArray(args.items) ? (args.items as Array<{ path?: unknown }>) : [];
+      return items.map((i) => (typeof i.path === "string" ? normalizePath(i.path) : "")).filter(Boolean);
+    },
+    declaration: {
+      name: "update_frontmatters",
+      description: "Update or remove YAML frontmatter keys across up to 15 notes in parallel.",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          items: {
+            type: "ARRAY",
+            items: {
+              type: "OBJECT",
+              properties: {
+                path: { type: "STRING" },
+                updates: { type: "OBJECT" },
+                remove: { type: "ARRAY", items: { type: "STRING" } }
+              },
+              required: ["path"]
+            }
+          }
+        },
+        required: ["items"]
+      }
+    },
+    execute: async (args) => {
+      const items = (Array.isArray(args.items)
+        ? (args.items as Array<{ path?: unknown; updates?: Record<string, unknown>; remove?: unknown[] }>)
+        : []
+      ).slice(0, 15);
+      const results = await Promise.all(
+        items.map(async (item) => {
+          const path = normalizePath(typeof item.path === "string" ? item.path : "");
+          const file = app.vault.getAbstractFileByPath(path);
+          if (!(file instanceof TFile)) return { path, ok: false, error: "File not found" };
+          const updates = item.updates ?? {};
+          const remove = Array.isArray(item.remove) ? item.remove.map(String) : [];
+          await app.fileManager.processFrontMatter(file, (fm: Record<string, unknown>) => {
+            for (const [k, v] of Object.entries(updates)) fm[k] = v;
+            for (const k of remove) delete fm[k];
+          });
+          return { path, ok: true, updatedKeys: Object.keys(updates) };
+        })
+      );
+      return { results };
     }
   });
 }
