@@ -1,6 +1,6 @@
 {
   "name": "gemini-turbo-scribe",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Token- & request-efficient Gemini AI assistant for Obsidian with true parallel tool calling, batch/diff tools, and smart context compaction.",
   "main": "main.js",
   "scripts": {
