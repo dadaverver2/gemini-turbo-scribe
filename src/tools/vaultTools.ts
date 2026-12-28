@@ -22,6 +22,30 @@ async function ensureFolderExists(app: App, folderPath: string): Promise<void> {
   }
 }
 
+export function extractHeadingSection(content: string, heading: string): string | null {
+  const target = heading.trim().replace(/^#+\s*/, "").toLowerCase();
+  if (!target) return null;
+  const lines = content.split("\n");
+  let startIdx = -1;
+  let startLevel = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(/^(#{1,6})\s+(.*)$/);
+    if (m) {
+      const level = m[1].length;
+      const text = m[2].trim().toLowerCase();
+      if (startIdx === -1) {
+        if (text === target || text.includes(target)) {
+          startIdx = i;
+          startLevel = level;
+        }
+      } else if (level <= startLevel) {
+        return lines.slice(startIdx, i).join("\n");
+      }
+    }
+  }
+  return startIdx !== -1 ? lines.slice(startIdx).join("\n") : null;
+}
+
 export function registerVaultTools(
   engine: ToolEngine,
   app: App,
@@ -33,7 +57,7 @@ export function registerVaultTools(
     declaration: {
       name: "read_files",
       description:
-        "Read 1 to 15 vault notes in one call. Prefer this over multiple single reads. Supports line range and char cap.",
+        "Read 1 to 15 vault notes in one call. Supports optional heading section filter, line range, and char cap.",
       parameters: {
         type: "OBJECT",
         properties: {
@@ -41,6 +65,10 @@ export function registerVaultTools(
             type: "ARRAY",
             items: { type: "STRING" },
             description: "Vault-relative file paths (e.g. ['5GWIA/Biologie/Thema 3.md'])."
+          },
+          heading: {
+            type: "STRING",
+            description: "Optional heading text to extract only that section (saves tokens on long notes)."
           },
           start_line: { type: "INTEGER", description: "Optional 1-indexed start line." },
           end_line: { type: "INTEGER", description: "Optional 1-indexed end line." },
@@ -54,6 +82,7 @@ export function registerVaultTools(
     },
     execute: async (args) => {
       const paths = (Array.isArray(args.paths) ? args.paths : []).slice(0, 15).map(String);
+      const heading = typeof args.heading === "string" ? args.heading.trim() : "";
       const startLine = typeof args.start_line === "number" ? Math.max(1, args.start_line) : undefined;
       const endLine = typeof args.end_line === "number" ? Math.max(1, args.end_line) : undefined;
       const maxChars =
@@ -68,7 +97,12 @@ export function registerVaultTools(
           }
           let content = await app.vault.cachedRead(file);
           const totalLines = content.split("\n").length;
-          if (startLine !== undefined || endLine !== undefined) {
+          if (heading) {
+            const sec = extractHeadingSection(content, heading);
+            if (sec !== null) {
+              content = sec;
+            }
+          } else if (startLine !== undefined || endLine !== undefined) {
             const lines = content.split("\n");
             const s = (startLine ?? 1) - 1;
             const e = endLine ?? lines.length;
@@ -538,6 +572,177 @@ export function registerVaultTools(
         await app.vault.create(memPath, content);
       }
       return { updated: true, path: memPath };
+    }
+  });
+
+  // 10b. write_files (batch parallel create/overwrite up to 10 files)
+  engine.register({
+    isWrite: true,
+    getLockKeys: (args) => {
+      const files = Array.isArray(args.files) ? (args.files as Array<{ path?: unknown }>) : [];
+      return files.map((f) => (typeof f.path === "string" ? normalizePath(f.path) : "")).filter(Boolean);
+    },
+    declaration: {
+      name: "write_files",
+      description: "Create or overwrite up to 10 notes in parallel in a single call.",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          files: {
+            type: "ARRAY",
+            items: {
+              type: "OBJECT",
+              properties: {
+                path: { type: "STRING" },
+                content: { type: "STRING" }
+              },
+              required: ["path", "content"]
+            }
+          }
+        },
+        required: ["files"]
+      }
+    },
+    execute: async (args) => {
+      const files = (Array.isArray(args.files) ? (args.files as Array<{ path?: unknown; content?: unknown }>) : []).slice(0, 10);
+      const results = await Promise.all(
+        files.map(async (item) => {
+          const path = normalizePath(typeof item.path === "string" ? item.path : "");
+          const content = typeof item.content === "string" ? item.content : "";
+          if (!path) return { path, ok: false, error: "Empty path" };
+          const existing = app.vault.getAbstractFileByPath(path);
+          if (existing instanceof TFile) {
+            await app.vault.modify(existing, content);
+            return { path, action: "updated", ok: true };
+          }
+          const parent = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+          if (parent) await ensureFolderExists(app, parent);
+          await app.vault.create(path, content);
+          return { path, action: "created", ok: true };
+        })
+      );
+      return { results };
+    }
+  });
+
+  // 10c. edit_files (batch parallel diff edits across multiple notes)
+  engine.register({
+    isWrite: true,
+    getLockKeys: (args) => {
+      const items = Array.isArray(args.files) ? (args.files as Array<{ path?: unknown }>) : [];
+      return items.map((f) => (typeof f.path === "string" ? normalizePath(f.path) : "")).filter(Boolean);
+    },
+    declaration: {
+      name: "edit_files",
+      description: "Apply targeted search-and-replace diffs across multiple notes in parallel.",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          files: {
+            type: "ARRAY",
+            items: {
+              type: "OBJECT",
+              properties: {
+                path: { type: "STRING" },
+                edits: {
+                  type: "ARRAY",
+                  items: {
+                    type: "OBJECT",
+                    properties: {
+                      target: { type: "STRING" },
+                      replacement: { type: "STRING" }
+                    },
+                    required: ["target", "replacement"]
+                  }
+                }
+              },
+              required: ["path", "edits"]
+            }
+          }
+        },
+        required: ["files"]
+      }
+    },
+    execute: async (args) => {
+      const items = (Array.isArray(args.files)
+        ? (args.files as Array<{ path?: unknown; edits?: Array<{ target?: unknown; replacement?: unknown }> }>)
+        : []
+      ).slice(0, 15);
+      const results = await Promise.all(
+        items.map(async (item) => {
+          const path = normalizePath(typeof item.path === "string" ? item.path : "");
+          const file = app.vault.getAbstractFileByPath(path);
+          if (!(file instanceof TFile)) return { path, ok: false, error: "File not found" };
+          let content = await app.vault.read(file);
+          let applied = 0;
+          for (const e of item.edits ?? []) {
+            const target = typeof e.target === "string" ? e.target : "";
+            const replacement = typeof e.replacement === "string" ? e.replacement : "";
+            if (!target || !content.includes(target)) {
+              return { path, ok: false, error: `Target not found: ${target.slice(0, 50)}` };
+            }
+            content = content.replace(target, replacement);
+            applied++;
+          }
+          await app.vault.modify(file, content);
+          return { path, ok: true, appliedEdits: applied };
+        })
+      );
+      return { results };
+    }
+  });
+
+  // 10d. recall_sessions (search past Agent Sessions locally)
+  engine.register({
+    isWrite: false,
+    declaration: {
+      name: "recall_sessions",
+      description: "Search past agent sessions by keyword to recall prior decisions or discussions.",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          query: { type: "STRING", description: "Keyword or topic to search in past sessions." },
+          limit: { type: "INTEGER", description: "Max sessions to return (default 5)." }
+        },
+        required: ["query"]
+      }
+    },
+    execute: async (args) => {
+      const query = (typeof args.query === "string" ? args.query : "").trim().toLowerCase();
+      const limit = typeof args.limit === "number" ? Math.min(15, Math.max(1, args.limit)) : 5;
+      const folders = [
+        normalizePath(`${getHistoryFolder() || "gemini-turbo-scribe"}/Agent-Sessions`),
+        "gemini-scribe/Agent-Sessions"
+      ];
+      const files: TFile[] = [];
+      for (const fp of folders) {
+        const folder = app.vault.getAbstractFileByPath(fp);
+        if (folder instanceof TFolder) {
+          for (const ch of folder.children) {
+            if (ch instanceof TFile && ch.extension === "md") files.push(ch);
+          }
+        }
+      }
+      files.sort((a, b) => b.stat.mtime - a.stat.mtime);
+
+      const hits: Array<{ path: string; title: string; snippet: string }> = [];
+      for (let i = 0; i < files.length && hits.length < limit; i += 15) {
+        const batch = files.slice(i, i + 15);
+        const res = await Promise.all(
+          batch.map(async (f) => {
+            const text = await app.vault.cachedRead(f);
+            const idx = text.toLowerCase().indexOf(query);
+            if (idx === -1 && !f.basename.toLowerCase().includes(query)) return null;
+            const start = Math.max(0, idx - 80);
+            const snippet = idx !== -1 ? text.slice(start, start + 260).replace(/\s+/g, " ") : text.slice(0, 220);
+            return { path: f.path, title: f.basename, snippet };
+          })
+        );
+        for (const h of res) {
+          if (h && hits.length < limit) hits.push(h);
+        }
+      }
+      return { matches: hits };
     }
   });
 }
