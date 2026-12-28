@@ -37,6 +37,7 @@ export function registerWebAndMediaTools(
   // 11. web_search (uses Gemini native Google Search grounding on fast model)
   engine.register({
     isWrite: false,
+    group: "web_media",
     declaration: {
       name: "web_search",
       description: "Search the web using Google Search grounding for current information.",
@@ -71,6 +72,7 @@ export function registerWebAndMediaTools(
   // 12. fetch_url
   engine.register({
     isWrite: false,
+    group: "web_media",
     declaration: {
       name: "fetch_url",
       description: "Fetch a webpage and extract clean compact text.",
@@ -96,6 +98,7 @@ export function registerWebAndMediaTools(
   // 13. generate_image
   engine.register({
     isWrite: true,
+    group: "web_media",
     getLockKeys: (args) => (typeof args.filename === "string" ? [String(args.filename)] : ["__img__"]),
     declaration: {
       name: "generate_image",
