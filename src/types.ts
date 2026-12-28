@@ -1,4 +1,5 @@
 export type ToolPolicyMode = "yolo" | "confirm_writes";
+export type ToolProfileMode = "all" | "vault_only";
 
 export interface ModelRoles {
   chat: string;
@@ -13,10 +14,16 @@ export interface ScheduledTaskConfig {
   prompt: string;
   intervalMinutes: number;
   enabled: boolean;
-  lastRun?: number;
+  model?: string;
+  lastRunAt?: number;
+  nextRunAt?: number;
+  consecutiveFailures?: number;
+  lastStatus?: "ok" | "error";
+  lastError?: string;
 }
 
 export interface GeminiTurboSettings {
+  /** Legacy plain-text field kept only for one-time migration into Obsidian SecretStorage. */
   apiKey: string;
   models: ModelRoles;
   userName: string;
@@ -30,6 +37,9 @@ export interface GeminiTurboSettings {
   maxAgentIterations: number;
   parallelConcurrency: number;
   toolPolicy: ToolPolicyMode;
+  toolProfile: ToolProfileMode;
+  enableExplicitCaching: boolean;
+  explicitCacheMinTokens: number;
   completionsEnabled: boolean;
   completionsDelayMs: number;
   showTokenUsage: boolean;
@@ -57,6 +67,9 @@ export const DEFAULT_SETTINGS: GeminiTurboSettings = {
   maxAgentIterations: 15,
   parallelConcurrency: 8,
   toolPolicy: "yolo",
+  toolProfile: "all",
+  enableExplicitCaching: false,
+  explicitCacheMinTokens: 32768,
   completionsEnabled: false,
   completionsDelayMs: 650,
   showTokenUsage: true,
@@ -77,6 +90,7 @@ export interface GeminiPart {
   thought?: boolean;
   thoughtSignature?: string;
   inlineData?: { mimeType: string; data: string };
+  fileData?: { mimeType: string; fileUri: string };
   functionCall?: {
     id?: string;
     name: string;
