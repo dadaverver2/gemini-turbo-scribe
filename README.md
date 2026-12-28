@@ -6,20 +6,22 @@ A token- and request-efficient Gemini AI assistant for [Obsidian](https://obsidi
 
 - **Parallel Tool Execution**: When Gemini emits multiple tool calls in a turn, independent read-only tools and writes to different files run concurrently (`Promise.all`), while writes to the same file path serialize safely.
 - **Batch & Diff Tools**:
-  - `read_files`: Read up to 15 notes in a single tool call with optional line ranges and character caps.
+  - `read_files`: Read up to 15 notes in a single tool call with optional `heading` section filter, line ranges, and character caps.
   - `search_vault`: Fast local search across filenames, note contents, and tags using Obsidian's metadata cache (zero API calls).
-  - `edit_file`: Targeted search-and-replace edits instead of rewriting entire files with `write_file`.
+  - `edit_file` & `edit_files`: Targeted search-and-replace diffs across one or multiple notes in parallel instead of rewriting entire files.
+  - `write_files`: Create or overwrite up to 10 notes in parallel in a single call.
   - `manage_files`: Batch folder creation, moves/renames, and deletes in one call.
-- **Smart Context Compaction**:
-  - Compact, cache-friendly system prompt (~300 tokens base).
+- **Smart Context Compaction & Caching**:
+  - Compact, cache-friendly system prompt (~300 tokens base) with modular tool profiles (`All Tools` vs. `Vault Only`).
   - Automatically compresses stale tool outputs older than N turns into 1-line summaries without breaking Gemini `functionCall`/`functionResponse` pairing.
-  - Sliding-window history budget (`maxHistoryTokens`, default `28,000`).
+  - Sliding-window history budget (`maxHistoryTokens`, default `28,000`) and optional Explicit Context Caching (`cachedContents`, off by default for free-tier API keys).
 - **Full Feature Set**:
-  - Streaming Agent sidebar with live token, cache, and parallel-savings HUD
-  - Summarize Active File to Frontmatter
-  - Rewrite Selection, Explain Selection, Complete at Cursor, Inline Completions toggle
+  - Streaming Agent sidebar with live token, cache, and parallel-savings HUD, Custom Prompts selector, Session History reload (`recall_sessions`), and Multimodal attachments (images & PDFs)
+  - Scheduled Tasks (background interval runner with auto-pause on repeated errors and run logs)
+  - `AGENTS.md` Generator (analyzes vault structure and recent notes via Google Files API)
+  - Summarize Active File to Frontmatter, Rewrite Selection, Explain Selection, Complete at Cursor, and CodeMirror 6 Inline Ghost Text (`Tab` to accept)
   - Web Search (Gemini Google Search grounding), Fetch URL, and Image Generation (`generate_image`)
-  - Optional `AGENTS.md` context injection and Markdown session logging
+  - Secure API key storage via Obsidian `SecretStorage`
 
 ## Installation
 
