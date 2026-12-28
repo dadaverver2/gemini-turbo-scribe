@@ -123,4 +123,42 @@ export class SessionService {
     }
     return results;
   }
+
+  async listSessions(): Promise<TFile[]> {
+    const settings = this.getSettings();
+    const folders = [
+      normalizePath(`${settings.historyFolder}/Agent-Sessions`),
+      "gemini-scribe/Agent-Sessions"
+    ];
+    const files: TFile[] = [];
+    for (const fp of folders) {
+      const folder = this.app.vault.getAbstractFileByPath(fp);
+      if (folder instanceof TFolder) {
+        for (const ch of folder.children) {
+          if (ch instanceof TFile && ch.extension === "md") files.push(ch);
+        }
+      }
+    }
+    return files.sort((a, b) => b.stat.mtime - a.stat.mtime);
+  }
+
+  async loadSessionEntries(file: TFile): Promise<ChatTranscriptEntry[]> {
+    const raw = await this.app.vault.cachedRead(file);
+    const entries: ChatTranscriptEntry[] = [];
+    const blocks = raw.split(/\n(?=## )/);
+    for (const block of blocks) {
+      if (block.startsWith("## Model")) {
+        const body = block.replace(/^## Model\n+/, "").replace(/\n> \[!reasoning\][\s\S]*$/m, "").trim();
+        if (body) entries.push({ role: "model", text: body, timestamp: "" });
+      } else if (block.startsWith("## ")) {
+        const body = block
+          .replace(/^## [^\n]+\n+/, "")
+          .replace(/^> \[!user\]\+\n/m, "")
+          .replace(/^> /gm, "")
+          .trim();
+        if (body) entries.push({ role: "user", text: body, timestamp: "" });
+      }
+    }
+    return entries;
+  }
 }
