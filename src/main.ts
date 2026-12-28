@@ -1,7 +1,10 @@
 import { Notice, Plugin, WorkspaceLeaf } from "obsidian";
 import { AgentRunner } from "./services/agentRunner";
+import { AgentsMdGenerator } from "./services/agentsMdGenerator";
 import { EditorActionService } from "./services/editorActions";
 import { GeminiClient } from "./services/geminiClient";
+import { createInlineCompletionExtension } from "./services/inlineCompletion";
+import { SchedulerService } from "./services/schedulerService";
 import { SessionService } from "./services/sessionService";
 import { ToolEngine } from "./tools/toolEngine";
 import { registerVaultTools } from "./tools/vaultTools";
@@ -9,20 +12,45 @@ import { registerWebAndMediaTools } from "./tools/webTools";
 import { DEFAULT_SETTINGS, GeminiTurboSettings } from "./types";
 import { TurboAgentView, VIEW_TYPE_TURBO_AGENT } from "./ui/agentView";
 import { GenerateImageModal } from "./ui/modals";
+import { SchedulerModal } from "./ui/schedulerModal";
 import { GeminiTurboSettingTab } from "./ui/settingsTab";
+
+const SECRET_KEY_ID = "gemini-turbo-scribe-api-key";
 
 export default class GeminiTurboPlugin extends Plugin {
   declare settings: GeminiTurboSettings;
+  private cachedApiKey = "";
   client!: GeminiClient;
   toolEngine!: ToolEngine;
   runner!: AgentRunner;
   sessionService!: SessionService;
   editorActions!: EditorActionService;
+  scheduler!: SchedulerService;
+  agentsMdGenerator!: AgentsMdGenerator;
+
+  getApiKey(): string {
+    return this.cachedApiKey;
+  }
+
+  async setApiKey(key: string): Promise<void> {
+    this.cachedApiKey = key;
+    const secretStorage = (this.app as { secretStorage?: { setSecret(id: string, val: string): void } }).secretStorage;
+    if (secretStorage) {
+      secretStorage.setSecret(SECRET_KEY_ID, key);
+      if (this.settings.apiKey) {
+        this.settings.apiKey = "";
+        await this.saveSettings();
+      }
+    } else {
+      this.settings.apiKey = key;
+      await this.saveSettings();
+    }
+  }
 
   async onload(): Promise<void> {
     await this.loadSettings();
 
-    this.client = new GeminiClient(() => this.settings.apiKey);
+    this.client = new GeminiClient(() => this.getApiKey());
     this.toolEngine = new ToolEngine();
 
     registerVaultTools(this.toolEngine, this.app, () => this.settings.historyFolder);
@@ -34,6 +62,32 @@ export default class GeminiTurboPlugin extends Plugin {
     this.runner = new AgentRunner(this.app, this.client, this.toolEngine, () => this.settings);
     this.sessionService = new SessionService(this.app, () => this.settings);
     this.editorActions = new EditorActionService(this.app, this.client, () => this.settings);
+    this.agentsMdGenerator = new AgentsMdGenerator(this.app, this.client, () => this.settings);
+    this.scheduler = new SchedulerService(
+      this.app,
+      this.runner,
+      () => this.settings,
+      () => this.saveSettings(),
+      () => Boolean(this.getApiKey().trim())
+    );
+
+    this.registerEditorExtension(
+      createInlineCompletionExtension(
+        this.editorActions,
+        () => this.settings,
+        () => Boolean(this.getApiKey().trim())
+      )
+    );
+
+    const startupTimer = window.setTimeout(() => {
+      void this.scheduler.checkDueTasks();
+    }, 15_000);
+    this.register(() => window.clearTimeout(startupTimer));
+    this.registerInterval(
+      window.setInterval(() => {
+        void this.scheduler.checkDueTasks();
+      }, 60_000)
+    );
 
     this.registerView(
       VIEW_TYPE_TURBO_AGENT,
@@ -129,6 +183,29 @@ export default class GeminiTurboPlugin extends Plugin {
       }
     });
 
+    this.addCommand({
+      id: "manage-scheduled-tasks",
+      name: "Manage Scheduled Tasks",
+      callback: () => {
+        new SchedulerModal(
+          this.app,
+          this.scheduler,
+          () => this.settings,
+          () => this.saveSettings()
+        ).open();
+      }
+    });
+
+    this.addCommand({
+      id: "generate-agents-md",
+      name: "Generate / Update AGENTS.md",
+      callback: () => {
+        void this.agentsMdGenerator.generate({ useGoogleFiles: true }).catch((e) => {
+          new Notice(`Failed to generate AGENTS.md: ${e instanceof Error ? e.message : String(e)}`);
+        });
+      }
+    });
+
     this.addSettingTab(new GeminiTurboSettingTab(this.app, this));
   }
 
@@ -163,6 +240,23 @@ export default class GeminiTurboPlugin extends Plugin {
     this.settings = Object.assign({}, DEFAULT_SETTINGS, data ?? {});
     if (data?.models) {
       this.settings.models = { ...DEFAULT_SETTINGS.models, ...data.models };
+    }
+
+    const secretStorage = (
+      this.app as { secretStorage?: { getSecret(id: string): string | null; setSecret(id: string, val: string): void } }
+    ).secretStorage;
+    if (secretStorage) {
+      const stored = secretStorage.getSecret(SECRET_KEY_ID);
+      if (stored) {
+        this.cachedApiKey = stored;
+      } else if (this.settings.apiKey) {
+        this.cachedApiKey = this.settings.apiKey;
+        secretStorage.setSecret(SECRET_KEY_ID, this.settings.apiKey);
+        this.settings.apiKey = "";
+        await this.saveSettings();
+      }
+    } else {
+      this.cachedApiKey = this.settings.apiKey || "";
     }
   }
 
