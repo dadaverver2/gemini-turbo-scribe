@@ -1,9 +1,44 @@
-import { App, Notice, PluginSettingTab, Setting } from "obsidian";
+import { App, Notice, PluginSettingTab, Setting, SettingDefinitionItem } from "obsidian";
 import GeminiTurboPlugin from "../main";
+import { ToolPolicyMode, ToolProfileMode } from "../types";
+import { SchedulerModal } from "./schedulerModal";
 
 export class GeminiTurboSettingTab extends PluginSettingTab {
   constructor(app: App, private plugin: GeminiTurboPlugin) {
     super(app, plugin);
+  }
+
+  getSettingDefinitions(): SettingDefinitionItem[] {
+    return [
+      {
+        name: "Tool Profile",
+        control: {
+          type: "dropdown",
+          key: "toolProfile",
+          options: { all: "All Tools", vault_only: "Vault Only (Minimal Tokens)" }
+        }
+      },
+      {
+        name: "Explicit Context Caching",
+        control: { type: "toggle", key: "enableExplicitCaching" }
+      },
+      {
+        name: "Include AGENTS.md",
+        control: { type: "toggle", key: "includeAgentsMd" }
+      },
+      {
+        name: "Inline Ghost Completions",
+        control: { type: "toggle", key: "completionsEnabled" }
+      },
+      {
+        name: "Save Agent Sessions as Markdown",
+        control: { type: "toggle", key: "saveSessions" }
+      },
+      {
+        name: "Show Token & Parallel Savings HUD",
+        control: { type: "toggle", key: "showTokenUsage" }
+      }
+    ];
   }
 
   display(): void {
@@ -11,18 +46,16 @@ export class GeminiTurboSettingTab extends PluginSettingTab {
     containerEl.empty();
     new Setting(containerEl).setName("Connection").setHeading();
 
-    // API Key
     new Setting(containerEl)
       .setName("Gemini API Key")
-      .setDesc("Stored in plugin data.json. Used directly for Gemini REST & SSE streaming.")
+      .setDesc("Stored securely in Obsidian SecretStorage (never written in plain text to data.json).")
       .addText((text) => {
         text.inputEl.type = "password";
         text
           .setPlaceholder("AIza...")
-          .setValue(this.plugin.settings.apiKey)
+          .setValue(this.plugin.getApiKey())
           .onChange(async (val) => {
-            this.plugin.settings.apiKey = val.trim();
-            await this.plugin.saveSettings();
+            await this.plugin.setApiKey(val.trim());
           });
       })
       .addButton((btn) =>
@@ -34,7 +67,7 @@ export class GeminiTurboSettingTab extends PluginSettingTab {
               this.plugin.settings.cachedModels = models;
               await this.plugin.saveSettings();
               this.plugin.refreshViewModels();
-              new Notice(`Loaded ${models.length} Gemini models. Reopen settings to see updated dropdowns.`);
+              new Notice(`Loaded ${models.length} Gemini models.`);
             }
           } catch (e) {
             new Notice(`Failed to load models: ${e instanceof Error ? e.message : String(e)}`);
@@ -106,8 +139,31 @@ export class GeminiTurboSettingTab extends PluginSettingTab {
     new Setting(containerEl).setName("Token & Request Efficiency").setHeading();
 
     new Setting(containerEl)
+      .setName("Tool Profile")
+      .setDesc("Vault Only omits web_search, fetch_url, and generate_image schemas to save tokens.")
+      .addDropdown((dd) =>
+        dd
+          .addOptions({ all: "All Tools", vault_only: "Vault Only (Minimal Tokens)" })
+          .setValue(this.plugin.settings.toolProfile)
+          .onChange(async (v) => {
+            this.plugin.settings.toolProfile = v as ToolProfileMode;
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("Explicit Context Caching")
+      .setDesc("Caches >32k token prefixes via Gemini cachedContents API. Keep OFF if using a free-tier API key.")
+      .addToggle((tg) =>
+        tg.setValue(this.plugin.settings.enableExplicitCaching).onChange(async (v) => {
+          this.plugin.settings.enableExplicitCaching = v;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
       .setName("Max History Tokens (Compaction Threshold)")
-      .setDesc("Slides/compacts older turns above this estimate (default 28000, much lower than 200k).")
+      .setDesc("Slides/compacts older turns above this estimate (default 28000).")
       .addText((t) =>
         t.setValue(String(this.plugin.settings.maxHistoryTokens)).onChange(async (v) => {
           const n = parseInt(v, 10);
@@ -155,6 +211,19 @@ export class GeminiTurboSettingTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
+      .setName("Generate Vault Context (AGENTS.md)")
+      .setDesc("Analyze vault structure & recent notes (with Google Files API) to build AGENTS.md.")
+      .addButton((btn) =>
+        btn.setButtonText("Generate AGENTS.md").onClick(() => {
+          btn.setDisabled(true);
+          void this.plugin.agentsMdGenerator
+            .generate({ useGoogleFiles: true })
+            .catch((e) => new Notice(`Failed: ${e instanceof Error ? e.message : String(e)}`))
+            .finally(() => btn.setDisabled(false));
+        })
+      );
+
+    new Setting(containerEl)
       .setName("Tool Write Policy")
       .setDesc("YOLO executes writes immediately; Confirm asks once per parallel batch.")
       .addDropdown((dd) =>
@@ -162,7 +231,7 @@ export class GeminiTurboSettingTab extends PluginSettingTab {
           .addOptions({ yolo: "YOLO (Auto-approve)", confirm_writes: "Confirm Writes (Batch)" })
           .setValue(this.plugin.settings.toolPolicy)
           .onChange(async (v) => {
-            this.plugin.settings.toolPolicy = v as "yolo" | "confirm_writes";
+            this.plugin.settings.toolPolicy = v as ToolPolicyMode;
             await this.plugin.saveSettings();
           })
       );
@@ -211,6 +280,20 @@ export class GeminiTurboSettingTab extends PluginSettingTab {
         tg.setValue(this.plugin.settings.completionsEnabled).onChange(async (v) => {
           this.plugin.settings.completionsEnabled = v;
           await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName("Scheduled Tasks")
+      .setDesc(`${this.plugin.settings.scheduledTasks.filter((t) => t.enabled).length} active task(s)`)
+      .addButton((btn) =>
+        btn.setButtonText("Manage Scheduled Tasks").onClick(() => {
+          new SchedulerModal(
+            this.app,
+            this.plugin.scheduler,
+            () => this.plugin.settings,
+            () => this.plugin.saveSettings()
+          ).open();
         })
       );
   }
