@@ -1,8 +1,11 @@
-import { App, TFile, normalizePath } from "obsidian";
+import { App, Notice, TFile, normalizePath } from "obsidian";
 import { GeminiContent, GeminiPart, GeminiTurboSettings, ToolCallItem, ToolExecutionResult, UsageStats } from "../types";
 import { ToolEngine, WriteConfirmationHandler } from "../tools/toolEngine";
-import { GeminiClient } from "./geminiClient";
+import { BatchUndoManager } from "./batchUndo";
 import { buildCompactSystemPrompt, compactHistory, estimateContentTokens } from "./contextCompactor";
+import { GeminiClient } from "./geminiClient";
+import { MultiProviderClient } from "./llmProvider";
+import { withCooldownRetry } from "./retry";
 
 const MULTIMODAL_MIMES: Record<string, string> = {
   png: "image/png",
@@ -26,7 +29,10 @@ export interface AgentRunCallbacks {
   onTextDelta?: (delta: string) => void;
   onThoughtDelta?: (delta: string) => void;
   onToolBatchStart?: (calls: ToolCallItem[]) => void;
+  onToolStart?: (call: ToolCallItem) => void;
   onToolResult?: (result: ToolExecutionResult) => void;
+  onRetryWait?: (info: { attempt: number; maxRetries: number; waitSeconds: number; reason: string }) => void;
+  onRetryResume?: () => void;
   onUsageUpdate?: (stats: UsageStats) => void;
 }
 
@@ -41,8 +47,10 @@ export interface AgentRunResult {
 export class AgentRunner {
   constructor(
     private app: App,
-    private client: GeminiClient,
+    private llm: MultiProviderClient,
+    private geminiClient: GeminiClient,
     private toolEngine: ToolEngine,
+    private batchUndo: BatchUndoManager,
     private getSettings: () => GeminiTurboSettings
   ) {}
 
@@ -120,7 +128,8 @@ export class AgentRunner {
       outputTokens: 0,
       requests: 0,
       toolCalls: 0,
-      parallelBatchesSaved: 0
+      parallelBatchesSaved: 0,
+      savedTokensEstimate: 0
     };
 
     const declarations = this.toolEngine.getDeclarations(settings.toolProfile);
@@ -132,23 +141,24 @@ export class AgentRunner {
       if (params.signal?.aborted) break;
       iterations++;
 
-      const { compacted } = compactHistory(workingHistory, {
+      const { compacted, savedChars } = compactHistory(workingHistory, {
         maxHistoryTokens: settings.maxHistoryTokens,
         staleToolAge: settings.staleToolAge,
         maxToolOutputChars: settings.maxToolOutputChars
       });
+      stats.savedTokensEstimate += Math.ceil(savedChars / 4);
 
-      // Optional explicit Gemini Context Caching (off by default for free-tier keys)
       let cachedContentName: string | undefined;
       let contentsToSend = compacted;
       if (
+        settings.provider === "gemini" &&
         settings.enableExplicitCaching &&
         compacted.length > 2 &&
         estimateContentTokens(compacted) >= settings.explicitCacheMinTokens
       ) {
         try {
           const prefix = compacted.slice(0, -1);
-          cachedContentName = await this.client.createCachedContent({
+          cachedContentName = await this.geminiClient.createCachedContent({
             model,
             systemInstruction,
             contents: prefix,
@@ -161,18 +171,35 @@ export class AgentRunner {
         }
       }
 
-      const response = await this.client.streamGenerateContent(
-        {
-          model,
-          contents: contentsToSend,
-          systemInstruction: cachedContentName ? undefined : systemInstruction,
-          tools: cachedContentName ? undefined : declarations,
-          cachedContent: cachedContentName,
-          signal: params.signal
+      const response = await withCooldownRetry(
+        async () => {
+          params.callbacks?.onRetryResume?.();
+          return this.llm.streamGenerateContent(
+            {
+              model,
+              contents: contentsToSend,
+              systemInstruction: cachedContentName ? undefined : systemInstruction,
+              tools: cachedContentName ? undefined : declarations,
+              cachedContent: cachedContentName,
+              signal: params.signal
+            },
+            {
+              onText: params.callbacks?.onTextDelta,
+              onThought: params.callbacks?.onThoughtDelta
+            }
+          );
         },
         {
-          onText: params.callbacks?.onTextDelta,
-          onThought: params.callbacks?.onThoughtDelta
+          cooldownSeconds: settings.retryCooldownSeconds,
+          maxRetries: 2,
+          signal: params.signal,
+          onWaiting: (info) => {
+            new Notice(
+              `${info.reason}. Waiting ${info.waitSeconds}s cooldown before retry (${info.attempt}/${info.maxRetries})...`,
+              8000
+            );
+            params.callbacks?.onRetryWait?.(info);
+          }
         }
       );
 
@@ -208,9 +235,12 @@ export class AgentRunner {
       }
       params.callbacks?.onToolBatchStart?.(response.toolCalls);
 
+      await this.batchUndo.snapshotForCalls(this.app, response.toolCalls);
+
       const results = await this.toolEngine.executeBatch(response.toolCalls, {
         concurrency: settings.parallelConcurrency,
         confirmWrites: settings.toolPolicy === "confirm_writes" ? params.confirmWrites : undefined,
+        onToolStart: (call) => params.callbacks?.onToolStart?.(call),
         onToolFinish: (res) => params.callbacks?.onToolResult?.(res)
       });
 
