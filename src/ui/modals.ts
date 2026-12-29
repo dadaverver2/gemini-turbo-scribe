@@ -1,4 +1,4 @@
-import { App, FuzzySuggestModal, Modal, Notice, Setting, TFile } from "obsidian";
+import { App, FuzzySuggestModal, Modal, Notice, Setting, TAbstractFile, TFile, TFolder } from "obsidian";
 import { GeminiClient } from "../services/geminiClient";
 
 export class BatchWriteConfirmModal extends Modal {
@@ -120,18 +120,58 @@ export class GenerateImageModal extends Modal {
   }
 }
 
-const ATTACHABLE_EXTENSIONS = new Set(["md", "png", "jpg", "jpeg", "webp", "pdf"]);
+const ATTACHABLE_EXTENSIONS = new Set([
+  "md",
+  "canvas",
+  "png",
+  "jpg",
+  "jpeg",
+  "webp",
+  "pdf",
+  "mp3",
+  "wav",
+  "m4a",
+  "ogg",
+  "webm"
+]);
 
-export class FileSuggestModal extends FuzzySuggestModal<TFile> {
-  constructor(app: App, private onSelectFile: (file: TFile) => void) {
+const AUDIO_EXTENSIONS = new Set(["mp3", "wav", "m4a", "ogg", "webm"]);
+
+export class FileSuggestModal extends FuzzySuggestModal<TAbstractFile> {
+  constructor(app: App, private onSelectFile: (item: TAbstractFile) => void) {
     super(app);
-    this.setPlaceholder("Attach a note, image, or PDF...");
+    this.setPlaceholder("Attach a note, folder, canvas, image, PDF, or audio...");
+  }
+
+  getItems(): TAbstractFile[] {
+    const folders = this.app.vault
+      .getAllLoadedFiles()
+      .filter((f): f is TFolder => f instanceof TFolder && f.path !== "/");
+    const files = this.app.vault
+      .getFiles()
+      .filter((f) => ATTACHABLE_EXTENSIONS.has(f.extension.toLowerCase()));
+    return [...folders, ...files];
+  }
+
+  getItemText(item: TAbstractFile): string {
+    return item instanceof TFolder ? `📁 ${item.path}/` : item.path;
+  }
+
+  onChooseItem(item: TAbstractFile): void {
+    this.onSelectFile(item);
+  }
+}
+
+export class AudioSuggestModal extends FuzzySuggestModal<TFile> {
+  constructor(app: App, private onSelectAudio: (file: TFile) => void) {
+    super(app);
+    this.setPlaceholder("Select an audio recording to transcribe...");
   }
 
   getItems(): TFile[] {
     return this.app.vault
       .getFiles()
-      .filter((f) => ATTACHABLE_EXTENSIONS.has(f.extension.toLowerCase()));
+      .filter((f) => AUDIO_EXTENSIONS.has(f.extension.toLowerCase()));
   }
 
   getItemText(item: TFile): string {
@@ -139,7 +179,7 @@ export class FileSuggestModal extends FuzzySuggestModal<TFile> {
   }
 
   onChooseItem(item: TFile): void {
-    this.onSelectFile(item);
+    this.onSelectAudio(item);
   }
 }
 
