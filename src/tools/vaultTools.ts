@@ -1,6 +1,8 @@
 import { App, MarkdownView, TFile, TFolder, normalizePath } from "obsidian";
 import { ToolEngine } from "./toolEngine";
 
+export type SubtaskRunner = (prompt: string, contextText?: string) => Promise<string>;
+
 function globToRegex(pattern: string): RegExp {
   const escaped = pattern
     .replace(/[.+^${}()|[\]\\]/g, "\\$&")
@@ -56,7 +58,8 @@ export function extractHeadingSection(content: string, heading: string): string 
 export function registerVaultTools(
   engine: ToolEngine,
   app: App,
-  getHistoryFolder: () => string
+  getHistoryFolder: () => string,
+  runSubtask?: SubtaskRunner
 ): void {
   // 1. read_files (batch read up to 15 files in one tool call)
   engine.register({
@@ -872,4 +875,93 @@ export function registerVaultTools(
       return { results };
     }
   });
+
+  // 10g. get_note_connections (outgoing WikiLinks + incoming backlinks in 0ms)
+  engine.register({
+    isWrite: false,
+    declaration: {
+      name: "get_note_connections",
+      description:
+        "Get outgoing [[WikiLinks]] and incoming backlinks for up to 10 notes using Obsidian's link graph.",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          paths: {
+            type: "ARRAY",
+            items: { type: "STRING" },
+            description: "Vault-relative note paths."
+          }
+        },
+        required: ["paths"]
+      }
+    },
+    execute: async (args) => {
+      const paths = (Array.isArray(args.paths) ? args.paths : []).slice(0, 10).map((p) => normalizePath(String(p)));
+      const resolved = app.metadataCache.resolvedLinks;
+      const connections = paths.map((path) => {
+        const outgoing = Object.keys(resolved[path] ?? {});
+        const backlinks: string[] = [];
+        for (const [source, targets] of Object.entries(resolved)) {
+          if (targets[path]) backlinks.push(source);
+        }
+        return { path, outgoing, backlinks };
+      });
+      return { connections };
+    }
+  });
+
+  // 10h. run_parallel_subtasks (Map-Reduce: run up to 12 independent subtasks concurrently on fast model)
+  if (runSubtask) {
+    engine.register({
+      isWrite: false,
+      declaration: {
+        name: "run_parallel_subtasks",
+        description:
+          "Run up to 12 independent summarization/extraction/check subtasks concurrently on the fast model, optionally grounding each with a vault note.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            tasks: {
+              type: "ARRAY",
+              items: {
+                type: "OBJECT",
+                properties: {
+                  id: { type: "STRING" },
+                  prompt: { type: "STRING" },
+                  note_path: { type: "STRING", description: "Optional note path to inject for this subtask." }
+                },
+                required: ["id", "prompt"]
+              }
+            }
+          },
+          required: ["tasks"]
+        }
+      },
+      execute: async (args) => {
+        const tasks = (Array.isArray(args.tasks)
+          ? (args.tasks as Array<{ id?: unknown; prompt?: unknown; note_path?: unknown }>)
+          : []
+        ).slice(0, 12);
+
+        const results = await Promise.all(
+          tasks.map(async (t) => {
+            const id = typeof t.id === "string" ? t.id : "task";
+            const prompt = typeof t.prompt === "string" ? t.prompt : "";
+            const notePath = typeof t.note_path === "string" && t.note_path ? normalizePath(t.note_path) : "";
+            let contextText: string | undefined;
+            if (notePath) {
+              const file = app.vault.getAbstractFileByPath(notePath);
+              if (file instanceof TFile) {
+                const raw = await app.vault.cachedRead(file);
+                contextText = raw.length > 10000 ? raw.slice(0, 10000) + "\n...[truncated]" : raw;
+              }
+            }
+            const output = await runSubtask(prompt, contextText);
+            return { id, note_path: notePath || undefined, output };
+          })
+        );
+        return { results };
+      }
+    });
+  }
 }
