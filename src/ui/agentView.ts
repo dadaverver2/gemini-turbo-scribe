@@ -1,5 +1,6 @@
 import { ItemView, MarkdownRenderer, Notice, TFile, WorkspaceLeaf } from "obsidian";
 import { AgentRunner } from "../services/agentRunner";
+import { BatchUndoManager } from "../services/batchUndo";
 import { ChatTranscriptEntry, SessionService } from "../services/sessionService";
 import { GeminiContent, GeminiTurboSettings, ToolCallItem, ToolExecutionResult, UsageStats } from "../types";
 import { BatchWriteConfirmModal, FileSuggestModal, SessionSuggestModal } from "./modals";
@@ -21,15 +22,18 @@ export class TurboAgentView extends ItemView {
     outputTokens: 0,
     requests: 0,
     toolCalls: 0,
-    parallelBatchesSaved: 0
+    parallelBatchesSaved: 0,
+    savedTokensEstimate: 0
   };
 
   private messagesEl!: HTMLElement;
   private statsEl!: HTMLElement;
+  private retryBannerEl!: HTMLElement;
   private chipsEl!: HTMLElement;
   private inputEl!: HTMLTextAreaElement;
   private sendBtn!: HTMLButtonElement;
   private stopBtn!: HTMLButtonElement;
+  private undoBtn!: HTMLButtonElement;
   private modelSelect!: HTMLSelectElement;
   private promptSelect!: HTMLSelectElement;
   private customPrompts: Array<{ name: string; path: string; content: string }> = [];
@@ -38,6 +42,7 @@ export class TurboAgentView extends ItemView {
     leaf: WorkspaceLeaf,
     private runner: AgentRunner,
     private sessionService: SessionService,
+    private batchUndo: BatchUndoManager,
     private getSettings: () => GeminiTurboSettings,
     private onSaveSettings: (patch: Partial<GeminiTurboSettings>) => Promise<void>
   ) {
@@ -104,6 +109,9 @@ export class TurboAgentView extends ItemView {
     this.statsEl = header.createDiv({ cls: "gts-stats-bar" });
     this.renderStats();
 
+    // Retry cooldown banner
+    this.retryBannerEl = header.createDiv({ cls: "gts-retry-banner gts-hidden" });
+
     // Messages
     this.messagesEl = root.createDiv({ cls: "gts-messages" });
     this.renderEmptyState();
@@ -126,12 +134,24 @@ export class TurboAgentView extends ItemView {
     });
 
     const btnRow = composer.createDiv({ cls: "gts-composer-actions" });
-    const attachBtn = btnRow.createEl("button", { text: "+ Attach", cls: "gts-btn-small" });
+    const leftBtns = btnRow.createDiv({ cls: "gts-composer-right" });
+    const attachBtn = leftBtns.createEl("button", { text: "+ Attach", cls: "gts-btn-small" });
     attachBtn.addEventListener("click", () => {
       new FileSuggestModal(this.app, (file) => {
         this.attachedPaths.add(file.path);
         this.renderChips();
       }).open();
+    });
+
+    this.undoBtn = leftBtns.createEl("button", { text: "Undo Batch", cls: "gts-btn-small gts-hidden" });
+    this.undoBtn.addEventListener("click", () => {
+      void (async () => {
+        const restored = await this.batchUndo.undoLastBatch(this.app);
+        this.updateUndoButton();
+        if (restored > 0) {
+          new Notice(`Restored ${restored} file(s) from last batch.`);
+        }
+      })();
     });
 
     const rightBtns = btnRow.createDiv({ cls: "gts-composer-right" });
@@ -140,6 +160,16 @@ export class TurboAgentView extends ItemView {
 
     this.sendBtn = rightBtns.createEl("button", { text: "Send", cls: "mod-cta gts-btn-small" });
     this.sendBtn.addEventListener("click", () => void this.handleSend());
+  }
+
+  private updateUndoButton(): void {
+    if (!this.undoBtn) return;
+    if (this.batchUndo.hasUndo()) {
+      this.undoBtn.removeClass("gts-hidden");
+      this.undoBtn.setText(`Undo Batch (${this.batchUndo.getCount()})`);
+    } else {
+      this.undoBtn.addClass("gts-hidden");
+    }
   }
 
   public async populatePrompts(): Promise<void> {
@@ -199,9 +229,11 @@ export class TurboAgentView extends ItemView {
       outputTokens: 0,
       requests: 0,
       toolCalls: 0,
-      parallelBatchesSaved: 0
+      parallelBatchesSaved: 0,
+      savedTokensEstimate: 0
     };
     this.messagesEl.empty();
+    this.retryBannerEl.addClass("gts-hidden");
     this.renderEmptyState();
     this.renderStats();
     this.renderChips();
@@ -225,7 +257,7 @@ export class TurboAgentView extends ItemView {
     });
     empty.createEl("p", {
       cls: "gts-empty-sub",
-      text: "Reads multiple notes concurrently, uses diff edits, and prunes stale tool outputs automatically."
+      text: "Reads & writes notes concurrently, uses diff edits, and prunes stale tool outputs automatically."
     });
   }
 
@@ -237,8 +269,9 @@ export class TurboAgentView extends ItemView {
     }
     this.statsEl.removeClass("gts-hidden");
     const s = this.totalStats;
+    const provider = this.getSettings().provider.toUpperCase();
     this.statsEl.setText(
-      `Req: ${s.requests} | In: ${s.promptTokens.toLocaleString()} (Cached: ${s.cachedTokens.toLocaleString()}) | Out: ${s.outputTokens.toLocaleString()} | Parallel saved: ${s.parallelBatchesSaved}`
+      `${provider} | Req: ${s.requests} | In: ${s.promptTokens.toLocaleString()} (Cached: ${s.cachedTokens.toLocaleString()}) | Out: ${s.outputTokens.toLocaleString()} | Parallel: ${s.parallelBatchesSaved} | Saved: ~${s.savedTokensEstimate.toLocaleString()}`
     );
   }
 
@@ -319,10 +352,12 @@ export class TurboAgentView extends ItemView {
     this.abortController = new AbortController();
     this.sendBtn.disabled = true;
     this.stopBtn.removeClass("gts-hidden");
+    this.retryBannerEl.addClass("gts-hidden");
 
     let streamedText = "";
     let streamedThoughts = "";
     const turnToolResults: ToolExecutionResult[] = [];
+    const pendingRows = new Map<string, HTMLElement>();
     const baseStats = { ...this.totalStats };
 
     try {
@@ -337,6 +372,15 @@ export class TurboAgentView extends ItemView {
             new BatchWriteConfirmModal(this.app, calls, resolve).open();
           }),
         callbacks: {
+          onRetryWait: (info) => {
+            this.retryBannerEl.removeClass("gts-hidden");
+            this.retryBannerEl.setText(
+              `⏳ ${info.reason} — waiting ${info.waitSeconds}s cooldown before retry (${info.attempt}/${info.maxRetries})...`
+            );
+          },
+          onRetryResume: () => {
+            this.retryBannerEl.addClass("gts-hidden");
+          },
           onThoughtDelta: (d) => {
             thoughtsDetails.removeClass("gts-hidden");
             streamedThoughts += d;
@@ -352,12 +396,25 @@ export class TurboAgentView extends ItemView {
             const badge = calls.length > 1 ? `⚡ ${calls.length} parallel` : "1 call";
             toolsSummary.setText(`Tools (${turnToolResults.length + calls.length} • ${badge})`);
           },
+          onToolStart: (call: ToolCallItem) => {
+            const key = call.id || `${call.name}_${pendingRows.size}`;
+            const row = toolsList.createDiv({ cls: "gts-tool-row" });
+            row.setText(`⏳ ${call.name}...`);
+            pendingRows.set(key, row);
+            this.messagesEl.scrollTop = this.messagesEl.scrollHeight;
+          },
           onToolResult: (res: ToolExecutionResult) => {
             turnToolResults.push(res);
-            const row = toolsList.createDiv({ cls: "gts-tool-row" });
-            row.setText(
-              `${res.success ? "✓" : "✗"} ${res.toolName} (${res.durationMs}ms)${res.error ? ` — ${res.error}` : ""}`
-            );
+            const key = res.id || Array.from(pendingRows.keys()).find((k) => k.startsWith(res.toolName));
+            const row = key ? pendingRows.get(key) : undefined;
+            const label = `${res.success ? "✓" : "✗"} ${res.toolName} (${res.durationMs}ms)${res.error ? ` — ${res.error}` : ""}`;
+            if (row) {
+              row.setText(label);
+              if (key) pendingRows.delete(key);
+            } else {
+              toolsList.createDiv({ cls: "gts-tool-row" }).setText(label);
+            }
+            this.updateUndoButton();
             this.messagesEl.scrollTop = this.messagesEl.scrollHeight;
           },
           onUsageUpdate: (s) => {
@@ -367,7 +424,8 @@ export class TurboAgentView extends ItemView {
               outputTokens: baseStats.outputTokens + s.outputTokens,
               requests: baseStats.requests + s.requests,
               toolCalls: baseStats.toolCalls + s.toolCalls,
-              parallelBatchesSaved: baseStats.parallelBatchesSaved + s.parallelBatchesSaved
+              parallelBatchesSaved: baseStats.parallelBatchesSaved + s.parallelBatchesSaved,
+              savedTokensEstimate: baseStats.savedTokensEstimate + s.savedTokensEstimate
             };
             this.renderStats();
           }
@@ -408,6 +466,8 @@ export class TurboAgentView extends ItemView {
       this.abortController = null;
       this.sendBtn.disabled = false;
       this.stopBtn.addClass("gts-hidden");
+      this.retryBannerEl.addClass("gts-hidden");
+      this.updateUndoButton();
       this.messagesEl.scrollTop = this.messagesEl.scrollHeight;
     }
   }
