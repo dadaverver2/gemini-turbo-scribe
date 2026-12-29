@@ -25,6 +25,8 @@ export interface ScheduledTaskConfig {
 export interface GeminiTurboSettings {
   /** Legacy plain-text field kept only for one-time migration into Obsidian SecretStorage. */
   apiKey: string;
+  /** Name of the secret in Obsidian's Keychain (SecretStorage). */
+  apiKeySecretName: string;
   models: ModelRoles;
   userName: string;
   historyFolder: string;
@@ -50,6 +52,7 @@ export interface GeminiTurboSettings {
 
 export const DEFAULT_SETTINGS: GeminiTurboSettings = {
   apiKey: "",
+  apiKeySecretName: "gemini-turbo-scribe-api-key",
   models: {
     chat: "gemini-2.5-flash",
     fast: "gemini-2.5-flash-lite",
