@@ -1,11 +1,11 @@
 import { App, Editor, Modal, Notice, Setting, TFile } from "obsidian";
 import { GeminiTurboSettings } from "../types";
-import { GeminiClient } from "./geminiClient";
+import { MultiProviderClient } from "./llmProvider";
 
 export class EditorActionService {
   constructor(
     private app: App,
-    private client: GeminiClient,
+    private client: MultiProviderClient,
     private getSettings: () => GeminiTurboSettings
   ) {}
 
