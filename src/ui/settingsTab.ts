@@ -1,6 +1,6 @@
 import { App, Notice, PluginSettingTab, SettingDefinitionItem } from "obsidian";
 import GeminiTurboPlugin from "../main";
-import { ToolPolicyMode, ToolProfileMode } from "../types";
+import { ChatLocationMode, ProviderType, ToolPolicyMode, ToolProfileMode } from "../types";
 import { SchedulerModal } from "./schedulerModal";
 
 export class GeminiTurboSettingTab extends PluginSettingTab {
@@ -35,6 +35,12 @@ export class GeminiTurboSettingTab extends PluginSettingTab {
   async setControlValue(key: string, value: unknown): Promise<void> {
     const s = this.plugin.settings;
     switch (key) {
+      case "provider":
+        s.provider = value as ProviderType;
+        break;
+      case "chatLocation":
+        s.chatLocation = value as ChatLocationMode;
+        break;
       case "models.chat":
         s.models.chat = String(value);
         this.plugin.refreshViewModels();
@@ -69,6 +75,11 @@ export class GeminiTurboSettingTab extends PluginSettingTab {
         if (!isNaN(n) && n >= 1 && n <= 20) s.parallelConcurrency = n;
         break;
       }
+      case "retryCooldownSeconds": {
+        const n = Number(value);
+        if (!isNaN(n) && n >= 5 && n <= 120) s.retryCooldownSeconds = n;
+        break;
+      }
       default:
         (s as unknown as Record<string, unknown>)[key] = value;
         break;
@@ -80,24 +91,55 @@ export class GeminiTurboSettingTab extends PluginSettingTab {
     return [
       {
         type: "group",
-        heading: "Connection",
+        heading: "Connection & Providers",
         items: [
           {
-            name: "Gemini API Key",
-            desc: "Select or add your Gemini API key in Obsidian's Keychain (SecretStorage).",
+            name: "Active AI Provider",
+            desc: "Choose between Google Gemini, OpenAI-compatible (OpenAI/OpenRouter/Groq), Ollama (local), or Anthropic.",
             control: {
-              type: "secret",
-              key: "apiKeySecretName"
+              type: "dropdown",
+              key: "provider",
+              options: {
+                gemini: "Google Gemini",
+                openai: "OpenAI / OpenRouter / Compatible",
+                ollama: "Ollama (Local)",
+                anthropic: "Anthropic (Claude)"
+              }
             }
           },
           {
-            name: "Available Gemini Models",
-            desc: "Fetch the latest models from the Gemini API using your configured key.",
+            name: "Gemini API Key",
+            desc: "Select or create your Gemini API key in Obsidian's Keychain (SecretStorage).",
+            control: { type: "secret", key: "apiKeySecretName" }
+          },
+          {
+            name: "OpenAI / OpenRouter API Key",
+            desc: "Optional Keychain secret for OpenAI, OpenRouter, or Groq.",
+            control: { type: "secret", key: "openaiApiKeySecretName" }
+          },
+          {
+            name: "OpenAI-Compatible Base URL",
+            desc: "e.g. https://api.openai.com/v1 or https://openrouter.ai/api/v1",
+            control: { type: "text", key: "openaiBaseUrl", placeholder: "https://api.openai.com/v1" }
+          },
+          {
+            name: "Anthropic API Key",
+            desc: "Optional Keychain secret for Anthropic Claude.",
+            control: { type: "secret", key: "anthropicApiKeySecretName" }
+          },
+          {
+            name: "Ollama Base URL",
+            desc: "Local Ollama server URL (default http://localhost:11434).",
+            control: { type: "text", key: "ollamaBaseUrl", placeholder: "http://localhost:11434" }
+          },
+          {
+            name: "Available Models",
+            desc: "Fetch available models for the currently selected provider.",
             action: (el) => {
               const btn = el.createEl("button", { text: "Refresh Models" });
               btn.addEventListener("click", () => {
                 btn.disabled = true;
-                void this.plugin.client
+                void this.plugin.llm
                   .listModels()
                   .then(async (models) => {
                     if (models.length > 0) {
@@ -105,7 +147,7 @@ export class GeminiTurboSettingTab extends PluginSettingTab {
                       await this.plugin.saveSettings();
                       this.plugin.refreshViewModels();
                       this.update();
-                      new Notice(`Loaded ${models.length} Gemini models.`);
+                      new Notice(`Loaded ${models.length} models.`);
                     }
                   })
                   .catch((e) => {
@@ -132,7 +174,7 @@ export class GeminiTurboSettingTab extends PluginSettingTab {
             }
           },
           {
-            name: "Fast Model (Summary, Rewrite, Web Search)",
+            name: "Fast Model (Subtasks, Summary, Rewrite, Web Search)",
             control: {
               type: "dropdown",
               key: "models.fast",
@@ -148,7 +190,7 @@ export class GeminiTurboSettingTab extends PluginSettingTab {
             }
           },
           {
-            name: "Image Generation Model",
+            name: "Image Generation Model (Gemini)",
             control: {
               type: "dropdown",
               key: "models.image",
@@ -191,6 +233,11 @@ export class GeminiTurboSettingTab extends PluginSettingTab {
             control: { type: "number", key: "parallelConcurrency", min: 1, max: 20, step: 1 }
           },
           {
+            name: "Retry Cooldown (seconds)",
+            desc: "Wait time with a visible notification before retrying after a 429 rate limit (default 40s).",
+            control: { type: "number", key: "retryCooldownSeconds", min: 5, max: 120, step: 5 }
+          },
+          {
             name: "Include AGENTS.md",
             desc: "Inject AGENTS.md (capped for token efficiency) into the system prompt.",
             control: { type: "toggle", key: "includeAgentsMd" }
@@ -226,6 +273,15 @@ export class GeminiTurboSettingTab extends PluginSettingTab {
         type: "group",
         heading: "Features & Vault",
         items: [
+          {
+            name: "Chat View Location",
+            desc: "Open the Agent Chat in the right sidebar or as a full main editor tab.",
+            control: {
+              type: "dropdown",
+              key: "chatLocation",
+              options: { sidebar: "Right Sidebar", tab: "Main Editor Tab" }
+            }
+          },
           {
             name: "User Name",
             control: { type: "text", key: "userName", placeholder: "User" }
