@@ -1,18 +1,23 @@
-import { App, Notice, TFile, normalizePath } from "obsidian";
+import { App, Notice, TFile, TFolder, normalizePath } from "obsidian";
 import { GeminiContent, GeminiPart, GeminiTurboSettings, ToolCallItem, ToolExecutionResult, UsageStats } from "../types";
 import { ToolEngine, WriteConfirmationHandler } from "../tools/toolEngine";
 import { BatchUndoManager } from "./batchUndo";
 import { buildCompactSystemPrompt, compactHistory, estimateContentTokens } from "./contextCompactor";
 import { GeminiClient } from "./geminiClient";
 import { MultiProviderClient } from "./llmProvider";
-import { withCooldownRetry } from "./retry";
+import { RetryWaitInfo, withCooldownRetry } from "./retry";
 
 const MULTIMODAL_MIMES: Record<string, string> = {
   png: "image/png",
   jpg: "image/jpeg",
   jpeg: "image/jpeg",
   webp: "image/webp",
-  pdf: "application/pdf"
+  pdf: "application/pdf",
+  mp3: "audio/mp3",
+  wav: "audio/wav",
+  m4a: "audio/mp4",
+  ogg: "audio/ogg",
+  webm: "audio/webm"
 };
 
 function arrayBufferToBase64(buf: ArrayBuffer): string {
@@ -31,7 +36,7 @@ export interface AgentRunCallbacks {
   onToolBatchStart?: (calls: ToolCallItem[]) => void;
   onToolStart?: (call: ToolCallItem) => void;
   onToolResult?: (result: ToolExecutionResult) => void;
-  onRetryWait?: (info: { attempt: number; maxRetries: number; waitSeconds: number; reason: string }) => void;
+  onRetryWait?: (info: RetryWaitInfo) => void;
   onRetryResume?: () => void;
   onUsageUpdate?: (stats: UsageStats) => void;
 }
@@ -97,16 +102,40 @@ export class AgentRunner {
 
     if (params.attachedFiles && params.attachedFiles.length > 0) {
       const textSnippets: string[] = [];
-      for (const p of params.attachedFiles.slice(0, 6)) {
-        const f = this.app.vault.getAbstractFileByPath(normalizePath(p));
-        if (!(f instanceof TFile)) continue;
+      const resolvedFiles: TFile[] = [];
+
+      for (const p of params.attachedFiles.slice(0, 8)) {
+        const entry = this.app.vault.getAbstractFileByPath(normalizePath(p));
+        if (entry instanceof TFile) {
+          resolvedFiles.push(entry);
+        } else if (entry instanceof TFolder) {
+          const folderFiles: TFile[] = [];
+          const collectFolder = (dir: TFolder) => {
+            for (const ch of dir.children) {
+              if (ch instanceof TFile && (ch.extension === "md" || ch.extension === "canvas")) {
+                folderFiles.push(ch);
+              } else if (ch instanceof TFolder) {
+                collectFolder(ch);
+              }
+            }
+          };
+          collectFolder(entry);
+          folderFiles.sort((a, b) => b.stat.mtime - a.stat.mtime);
+          for (const ff of folderFiles.slice(0, 10)) {
+            if (!resolvedFiles.includes(ff)) resolvedFiles.push(ff);
+          }
+        }
+      }
+
+      for (const f of resolvedFiles.slice(0, 12)) {
         const mime = MULTIMODAL_MIMES[f.extension.toLowerCase()];
         if (mime) {
           const buf = await this.app.vault.readBinary(f);
           userParts.push({ inlineData: { mimeType: mime, data: arrayBufferToBase64(buf) } });
         } else {
           const raw = await this.app.vault.cachedRead(f);
-          const capped = raw.length > 6000 ? raw.slice(0, 6000) + "\n...[truncated]" : raw;
+          const cap = resolvedFiles.length > 4 ? 3000 : 6000;
+          const capped = raw.length > cap ? raw.slice(0, cap) + "\n...[truncated]" : raw;
           textSnippets.push(`--- ${f.path} ---\n${capped}`);
         }
       }
@@ -198,6 +227,9 @@ export class AgentRunner {
               `${info.reason}. Waiting ${info.waitSeconds}s cooldown before retry (${info.attempt}/${info.maxRetries})...`,
               8000
             );
+            params.callbacks?.onRetryWait?.(info);
+          },
+          onCountdown: (info) => {
             params.callbacks?.onRetryWait?.(info);
           }
         }
