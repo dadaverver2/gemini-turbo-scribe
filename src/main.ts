@@ -29,14 +29,18 @@ export default class GeminiTurboPlugin extends Plugin {
   agentsMdGenerator!: AgentsMdGenerator;
 
   getApiKey(): string {
-    return this.cachedApiKey;
+    const secretName = this.settings.apiKeySecretName || SECRET_KEY_ID;
+    const secretStorage = (this.app as { secretStorage?: { getSecret(id: string): string | null } }).secretStorage;
+    const fromStorage = secretStorage?.getSecret(secretName);
+    return (fromStorage || this.cachedApiKey || this.settings.apiKey || "").trim();
   }
 
   async setApiKey(key: string): Promise<void> {
     this.cachedApiKey = key;
+    const secretName = this.settings.apiKeySecretName || SECRET_KEY_ID;
     const secretStorage = (this.app as { secretStorage?: { setSecret(id: string, val: string): void } }).secretStorage;
     if (secretStorage) {
-      secretStorage.setSecret(SECRET_KEY_ID, key);
+      secretStorage.setSecret(secretName, key);
       if (this.settings.apiKey) {
         this.settings.apiKey = "";
         await this.saveSettings();
@@ -242,16 +246,18 @@ export default class GeminiTurboPlugin extends Plugin {
       this.settings.models = { ...DEFAULT_SETTINGS.models, ...data.models };
     }
 
+    const secretName = this.settings.apiKeySecretName || SECRET_KEY_ID;
     const secretStorage = (
       this.app as { secretStorage?: { getSecret(id: string): string | null; setSecret(id: string, val: string): void } }
     ).secretStorage;
     if (secretStorage) {
-      const stored = secretStorage.getSecret(SECRET_KEY_ID);
+      const stored = secretStorage.getSecret(secretName);
       if (stored) {
         this.cachedApiKey = stored;
       } else if (this.settings.apiKey) {
         this.cachedApiKey = this.settings.apiKey;
-        secretStorage.setSecret(SECRET_KEY_ID, this.settings.apiKey);
+        this.settings.apiKeySecretName = secretName;
+        secretStorage.setSecret(secretName, this.settings.apiKey);
         this.settings.apiKey = "";
         await this.saveSettings();
       }
