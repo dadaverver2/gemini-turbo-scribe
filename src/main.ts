@@ -13,7 +13,7 @@ import { registerVaultTools } from "./tools/vaultTools";
 import { registerWebAndMediaTools } from "./tools/webTools";
 import { DEFAULT_SETTINGS, GeminiTurboSettings, ProviderType } from "./types";
 import { TurboAgentView, VIEW_TYPE_TURBO_AGENT } from "./ui/agentView";
-import { GenerateImageModal } from "./ui/modals";
+import { AudioSuggestModal, GenerateImageModal } from "./ui/modals";
 import { SchedulerModal } from "./ui/schedulerModal";
 import { GeminiTurboSettingTab } from "./ui/settingsTab";
 
@@ -258,6 +258,43 @@ export default class GeminiTurboPlugin extends Plugin {
         });
       }
     });
+
+    this.addCommand({
+      id: "transcribe-audio",
+      name: "Transcribe Audio Recording",
+      callback: () => {
+        new AudioSuggestModal(this.app, (file) => {
+          void this.editorActions.transcribeAudioFile(file).catch((e) => {
+            new Notice(`Transcription failed: ${e instanceof Error ? e.message : String(e)}`);
+          });
+        }).open();
+      }
+    });
+
+    this.registerEvent(
+      this.app.workspace.on("editor-menu", (menu, editor) => {
+        if (!editor.getSelection().trim()) return;
+        menu.addItem((item) =>
+          item
+            .setTitle("Gemini Turbo: Rewrite Selection")
+            .setIcon("zap")
+            .onClick(() => void this.editorActions.rewriteSelection(editor))
+        );
+        menu.addItem((item) =>
+          item
+            .setTitle("Gemini Turbo: Explain Selection")
+            .setIcon("help-circle")
+            .onClick(() => {
+              void (async () => {
+                const view = await this.activateView();
+                await this.editorActions.explainSelection(editor, (q, a) => {
+                  view?.showExternalAnswer(q, a);
+                });
+              })();
+            })
+        );
+      })
+    );
 
     this.addSettingTab(new GeminiTurboSettingTab(this.app, this));
   }
