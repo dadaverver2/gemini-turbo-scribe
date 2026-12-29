@@ -27,13 +27,22 @@ export async function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<
   });
 }
 
+export interface RetryWaitInfo {
+  attempt: number;
+  maxRetries: number;
+  waitSeconds: number;
+  remainingSeconds: number;
+  reason: string;
+}
+
 export async function withCooldownRetry<T>(
   fn: () => Promise<T>,
   options: {
     cooldownSeconds?: number;
     maxRetries?: number;
     signal?: AbortSignal;
-    onWaiting?: (info: { attempt: number; maxRetries: number; waitSeconds: number; reason: string }) => void;
+    onWaiting?: (info: RetryWaitInfo) => void;
+    onCountdown?: (info: RetryWaitInfo) => void;
   } = {}
 ): Promise<T> {
   const waitSeconds = Math.max(1, options.cooldownSeconds ?? 40);
@@ -52,8 +61,34 @@ export async function withCooldownRetry<T>(
         throw err;
       }
       attempt++;
-      options.onWaiting?.({ attempt, maxRetries, waitSeconds, reason: check.reason });
-      await sleepWithAbort(waitSeconds * 1000, options.signal);
+      const totalMs = waitSeconds * 1000;
+      const startInfo: RetryWaitInfo = {
+        attempt,
+        maxRetries,
+        waitSeconds,
+        remainingSeconds: Math.ceil(waitSeconds),
+        reason: check.reason
+      };
+      options.onWaiting?.(startInfo);
+
+      if (waitSeconds >= 1 && options.onCountdown) {
+        let elapsedMs = 0;
+        while (elapsedMs < totalMs) {
+          const remaining = Math.max(1, Math.ceil((totalMs - elapsedMs) / 1000));
+          options.onCountdown({
+            attempt,
+            maxRetries,
+            waitSeconds,
+            remainingSeconds: remaining,
+            reason: check.reason
+          });
+          const stepMs = Math.min(1000, totalMs - elapsedMs);
+          await sleepWithAbort(stepMs, options.signal);
+          elapsedMs += stepMs;
+        }
+      } else {
+        await sleepWithAbort(totalMs, options.signal);
+      }
     }
   }
 }
