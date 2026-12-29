@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { computeNextRun, isTaskDue } from "../src/services/schedulerHelpers";
+import { isRetryableError, withCooldownRetry } from "../src/services/retry";
 import { ToolEngine } from "../src/tools/toolEngine";
 import {
   buildCompactSystemPrompt,
@@ -223,5 +224,32 @@ describe("ToolEngine modular profiles", () => {
 
     expect(engine.getDeclarations("all").map((d) => d.name)).toEqual(["read_files", "web_search"]);
     expect(engine.getDeclarations("vault_only").map((d) => d.name)).toEqual(["read_files"]);
+  });
+});
+
+describe("Cooldown retry helper", () => {
+  it("detects 429 rate limits and notifies caller during cooldown", async () => {
+    expect(isRetryableError(new Error("Gemini API error (429): quota exceeded")).retryable).toBe(true);
+    expect(isRetryableError(new Error("Invalid API key (401)")).retryable).toBe(false);
+
+    let calls = 0;
+    let notifiedWait = 0;
+    const res = await withCooldownRetry(
+      async () => {
+        calls++;
+        if (calls === 1) throw new Error("429 rate limit");
+        return "ok";
+      },
+      {
+        cooldownSeconds: 0.01,
+        maxRetries: 1,
+        onWaiting: (info) => {
+          notifiedWait = info.waitSeconds;
+        }
+      }
+    );
+    expect(res).toBe("ok");
+    expect(calls).toBe(2);
+    expect(notifiedWait).toBe(1);
   });
 });
