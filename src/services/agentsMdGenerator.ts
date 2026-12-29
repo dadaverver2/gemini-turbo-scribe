@@ -1,11 +1,13 @@
 import { App, Notice, TFile, normalizePath } from "obsidian";
 import { GeminiPart, GeminiTurboSettings } from "../types";
 import { GeminiClient } from "./geminiClient";
+import { MultiProviderClient } from "./llmProvider";
 
 export class AgentsMdGenerator {
   constructor(
     private app: App,
-    private client: GeminiClient,
+    private llm: MultiProviderClient,
+    private geminiClient: GeminiClient,
     private getSettings: () => GeminiTurboSettings
   ) {}
 
@@ -66,9 +68,9 @@ export class AgentsMdGenerator {
     let uploadedName: string | null = null;
     const parts: GeminiPart[] = [];
 
-    if (options.useGoogleFiles) {
+    if (options.useGoogleFiles && settings.provider === "gemini") {
       try {
-        const uploaded = await this.client.uploadFile({
+        const uploaded = await this.geminiClient.uploadFile({
           content: digest,
           mimeType: "text/plain",
           displayName: "vault-digest.txt"
@@ -85,7 +87,7 @@ export class AgentsMdGenerator {
     }
 
     try {
-      const res = await this.client.generateContent({
+      const res = await this.llm.generateContent({
         model: settings.models.chat,
         contents: [{ role: "user", parts }],
         temperature: 0.3
@@ -104,7 +106,7 @@ export class AgentsMdGenerator {
       return targetPath;
     } finally {
       if (uploadedName) {
-        void this.client.deleteGoogleFile(uploadedName).catch(() => undefined);
+        void this.geminiClient.deleteGoogleFile(uploadedName).catch(() => undefined);
       }
     }
   }
