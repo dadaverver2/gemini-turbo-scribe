@@ -1,5 +1,7 @@
 export type ToolPolicyMode = "yolo" | "confirm_writes";
 export type ToolProfileMode = "all" | "vault_only";
+export type ProviderType = "gemini" | "openai" | "ollama" | "anthropic";
+export type ChatLocationMode = "sidebar" | "tab";
 
 export interface ModelRoles {
   chat: string;
@@ -25,8 +27,16 @@ export interface ScheduledTaskConfig {
 export interface GeminiTurboSettings {
   /** Legacy plain-text field kept only for one-time migration into Obsidian SecretStorage. */
   apiKey: string;
-  /** Name of the secret in Obsidian's Keychain (SecretStorage). */
+  /** Secret name in Obsidian Keychain for Gemini. */
   apiKeySecretName: string;
+  /** Secret name in Obsidian Keychain for OpenAI / OpenRouter / Groq. */
+  openaiApiKeySecretName: string;
+  /** Secret name in Obsidian Keychain for Anthropic. */
+  anthropicApiKeySecretName: string;
+  provider: ProviderType;
+  openaiBaseUrl: string;
+  ollamaBaseUrl: string;
+  chatLocation: ChatLocationMode;
   models: ModelRoles;
   userName: string;
   historyFolder: string;
@@ -38,6 +48,7 @@ export interface GeminiTurboSettings {
   maxToolOutputChars: number;
   maxAgentIterations: number;
   parallelConcurrency: number;
+  retryCooldownSeconds: number;
   toolPolicy: ToolPolicyMode;
   toolProfile: ToolProfileMode;
   enableExplicitCaching: boolean;
@@ -53,6 +64,12 @@ export interface GeminiTurboSettings {
 export const DEFAULT_SETTINGS: GeminiTurboSettings = {
   apiKey: "",
   apiKeySecretName: "gemini-turbo-scribe-api-key",
+  openaiApiKeySecretName: "gemini-turbo-scribe-openai-key",
+  anthropicApiKeySecretName: "gemini-turbo-scribe-anthropic-key",
+  provider: "gemini",
+  openaiBaseUrl: "https://api.openai.com/v1",
+  ollamaBaseUrl: "http://localhost:11434",
+  chatLocation: "sidebar",
   models: {
     chat: "gemini-2.5-flash",
     fast: "gemini-2.5-flash-lite",
@@ -69,6 +86,7 @@ export const DEFAULT_SETTINGS: GeminiTurboSettings = {
   maxToolOutputChars: 10000,
   maxAgentIterations: 15,
   parallelConcurrency: 8,
+  retryCooldownSeconds: 40,
   toolPolicy: "yolo",
   toolProfile: "all",
   enableExplicitCaching: false,
@@ -145,6 +163,7 @@ export interface UsageStats {
   requests: number;
   toolCalls: number;
   parallelBatchesSaved: number;
+  savedTokensEstimate: number;
 }
 
 export interface StreamCallbacks {
