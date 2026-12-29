@@ -964,4 +964,138 @@ export function registerVaultTools(
       }
     });
   }
+
+  // 10i. get_templates (discover Templates/ folder notes and structure)
+  engine.register({
+    isWrite: false,
+    declaration: {
+      name: "get_templates",
+      description:
+        "List note templates from the vault's Templates/ folder, optionally returning their contents.",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          folder: { type: "STRING", description: "Template folder path (default 'Templates')." },
+          include_content: { type: "BOOLEAN", description: "Include template markdown content (default true)." }
+        }
+      }
+    },
+    execute: async (args) => {
+      const folderPath = normalizePath(
+        typeof args.folder === "string" && args.folder.trim() ? args.folder.trim() : "Templates"
+      );
+      const includeContent = args.include_content !== false;
+      const folder = app.vault.getAbstractFileByPath(folderPath);
+      if (!(folder instanceof TFolder)) {
+        return { folder: folderPath, templates: [], note: "Template folder not found" };
+      }
+      const files: TFile[] = [];
+      const walk = (dir: TFolder) => {
+        for (const ch of dir.children) {
+          if (ch instanceof TFile && ch.extension === "md") files.push(ch);
+          else if (ch instanceof TFolder) walk(ch);
+        }
+      };
+      walk(folder);
+
+      const templates = await Promise.all(
+        files.slice(0, 15).map(async (f) => ({
+          name: f.basename,
+          path: f.path,
+          ...(includeContent ? { content: (await app.vault.cachedRead(f)).slice(0, 4000) } : {})
+        }))
+      );
+      return { folder: folderPath, templates };
+    }
+  });
+
+  // 10j. create_canvas (create an Obsidian .canvas mindmap/board)
+  engine.register({
+    isWrite: true,
+    getLockKeys: (args) => (typeof args.path === "string" ? [normalizePath(args.path)] : []),
+    declaration: {
+      name: "create_canvas",
+      description:
+        "Create an Obsidian .canvas file with text/file nodes and edges for mindmaps or study boards.",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          path: { type: "STRING", description: "Vault path ending in .canvas" },
+          nodes: {
+            type: "ARRAY",
+            items: {
+              type: "OBJECT",
+              properties: {
+                id: { type: "STRING" },
+                type: { type: "STRING", enum: ["text", "file"] },
+                text: { type: "STRING", description: "Markdown text for type='text'." },
+                file: { type: "STRING", description: "Note path for type='file'." },
+                color: { type: "STRING", description: "Optional Obsidian color '1'-'6'." }
+              },
+              required: ["id", "type"]
+            }
+          },
+          edges: {
+            type: "ARRAY",
+            items: {
+              type: "OBJECT",
+              properties: {
+                id: { type: "STRING" },
+                fromNode: { type: "STRING" },
+                toNode: { type: "STRING" },
+                label: { type: "STRING" }
+              },
+              required: ["fromNode", "toNode"]
+            }
+          }
+        },
+        required: ["path", "nodes"]
+      }
+    },
+    execute: async (args) => {
+      let path = normalizePath(String(args.path ?? "Canvas.canvas"));
+      if (!path.endsWith(".canvas")) path += ".canvas";
+
+      const rawNodes = Array.isArray(args.nodes)
+        ? (args.nodes as Array<{ id?: string; type?: string; text?: string; file?: string; color?: string }>)
+        : [];
+      const rawEdges = Array.isArray(args.edges)
+        ? (args.edges as Array<{ id?: string; fromNode?: string; toNode?: string; label?: string }>)
+        : [];
+
+      const cols = 3;
+      const nodes = rawNodes.map((n, idx) => {
+        const col = idx % cols;
+        const row = Math.floor(idx / cols);
+        return {
+          id: String(n.id || `node_${idx}`),
+          type: n.type === "file" ? "file" : "text",
+          ...(n.type === "file" ? { file: normalizePath(String(n.file ?? "")) } : { text: String(n.text ?? "") }),
+          ...(n.color ? { color: String(n.color) } : {}),
+          x: col * 340,
+          y: row * 240,
+          width: 300,
+          height: 180
+        };
+      });
+
+      const edges = rawEdges.map((e, idx) => ({
+        id: String(e.id || `edge_${idx}`),
+        fromNode: String(e.fromNode ?? ""),
+        toNode: String(e.toNode ?? ""),
+        ...(e.label ? { label: String(e.label) } : {})
+      }));
+
+      const jsonStr = JSON.stringify({ nodes, edges }, null, 2);
+      const parent = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+      if (parent) await ensureFolderExists(app, parent);
+      const existing = app.vault.getAbstractFileByPath(path);
+      if (existing instanceof TFile) {
+        await app.vault.modify(existing, jsonStr);
+      } else {
+        await app.vault.create(path, jsonStr);
+      }
+      return { path, nodes: nodes.length, edges: edges.length };
+    }
+  });
 }
