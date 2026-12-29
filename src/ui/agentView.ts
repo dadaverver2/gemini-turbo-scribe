@@ -1,4 +1,4 @@
-import { ItemView, MarkdownRenderer, Notice, TFile, WorkspaceLeaf } from "obsidian";
+import { ItemView, MarkdownRenderer, Notice, TFile, TFolder, WorkspaceLeaf } from "obsidian";
 import { AgentRunner } from "../services/agentRunner";
 import { BatchUndoManager } from "../services/batchUndo";
 import { ChatTranscriptEntry, SessionService } from "../services/sessionService";
@@ -29,6 +29,7 @@ export class TurboAgentView extends ItemView {
   private messagesEl!: HTMLElement;
   private statsEl!: HTMLElement;
   private retryBannerEl!: HTMLElement;
+  private autocompleteEl!: HTMLElement;
   private chipsEl!: HTMLElement;
   private inputEl!: HTMLTextAreaElement;
   private sendBtn!: HTMLButtonElement;
@@ -122,13 +123,19 @@ export class TurboAgentView extends ItemView {
 
     // Composer
     const composer = root.createDiv({ cls: "gts-composer" });
+    this.autocompleteEl = composer.createDiv({ cls: "gts-autocomplete gts-hidden" });
     this.inputEl = composer.createEl("textarea", {
       cls: "gts-input",
-      attr: { placeholder: "Ask anything... (Enter to send, Shift+Enter for newline)", rows: "3" }
+      attr: { placeholder: "Ask anything... (@ attach file/folder, / prompt, Enter to send)", rows: "3" }
     });
+    this.inputEl.addEventListener("input", () => this.handleAutocomplete());
     this.inputEl.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        this.autocompleteEl.addClass("gts-hidden");
+      }
       if (e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
+        this.autocompleteEl.addClass("gts-hidden");
         void this.handleSend();
       }
     });
@@ -299,14 +306,83 @@ export class TurboAgentView extends ItemView {
     });
 
     for (const p of this.attachedPaths) {
+      const entry = this.app.vault.getAbstractFileByPath(p);
+      const label = entry instanceof TFolder ? `📁 ${p.split("/").pop() || p}` : p.split("/").pop() || p;
       const chip = this.chipsEl.createSpan({ cls: "gts-chip is-active" });
-      chip.createSpan({ text: p.split("/").pop() || p });
+      chip.createSpan({ text: label });
       const x = chip.createSpan({ text: " ×", cls: "gts-chip-x" });
       x.addEventListener("click", () => {
         this.attachedPaths.delete(p);
         this.renderChips();
       });
     }
+  }
+
+  private handleAutocomplete(): void {
+    const val = this.inputEl.value;
+    const cursor = this.inputEl.selectionStart ?? val.length;
+    const before = val.slice(0, cursor);
+
+    // '/' prompt selector at start of input
+    const slashMatch = before.match(/^\/([^\s]*)$/);
+    if (slashMatch) {
+      const q = slashMatch[1].toLowerCase();
+      const matches = this.customPrompts.filter((p) => p.name.toLowerCase().includes(q)).slice(0, 6);
+      if (matches.length === 0) {
+        this.autocompleteEl.addClass("gts-hidden");
+        return;
+      }
+      this.autocompleteEl.empty();
+      this.autocompleteEl.removeClass("gts-hidden");
+      for (const p of matches) {
+        const item = this.autocompleteEl.createDiv({ cls: "gts-ac-item", text: `/ ${p.name}` });
+        item.addEventListener("click", () => {
+          this.selectedCustomPrompt = p.content;
+          if (this.promptSelect) this.promptSelect.value = p.content;
+          this.inputEl.value = "";
+          this.autocompleteEl.addClass("gts-hidden");
+          new Notice(`Active prompt: ${p.name}`);
+        });
+      }
+      return;
+    }
+
+    // '@' file or folder mention
+    const atMatch = before.match(/(?:^|\s)@([^\s]*)$/);
+    if (atMatch) {
+      const q = atMatch[1].toLowerCase();
+      const folders = this.app.vault
+        .getAllLoadedFiles()
+        .filter((f): f is TFolder => f instanceof TFolder && f.path !== "/" && f.path.toLowerCase().includes(q))
+        .slice(0, 4);
+      const files = this.app.vault
+        .getFiles()
+        .filter((f) => f.path.toLowerCase().includes(q))
+        .slice(0, 6);
+      const items = [...folders, ...files].slice(0, 8);
+
+      if (items.length === 0) {
+        this.autocompleteEl.addClass("gts-hidden");
+        return;
+      }
+      this.autocompleteEl.empty();
+      this.autocompleteEl.removeClass("gts-hidden");
+      for (const entry of items) {
+        const label = entry instanceof TFolder ? `📁 ${entry.path}/` : entry.path;
+        const row = this.autocompleteEl.createDiv({ cls: "gts-ac-item", text: label });
+        row.addEventListener("click", () => {
+          this.attachedPaths.add(entry.path);
+          this.renderChips();
+          const replaced = before.replace(/@([^\s]*)$/, "") + val.slice(cursor);
+          this.inputEl.value = replaced;
+          this.autocompleteEl.addClass("gts-hidden");
+          this.inputEl.focus();
+        });
+      }
+      return;
+    }
+
+    this.autocompleteEl.addClass("gts-hidden");
   }
 
   private appendMessageBubble(role: "user" | "model", text: string): HTMLElement {
@@ -375,7 +451,7 @@ export class TurboAgentView extends ItemView {
           onRetryWait: (info) => {
             this.retryBannerEl.removeClass("gts-hidden");
             this.retryBannerEl.setText(
-              `⏳ ${info.reason} — waiting ${info.waitSeconds}s cooldown before retry (${info.attempt}/${info.maxRetries})...`
+              `⏳ ${info.reason} — retrying in ${info.remainingSeconds}s... (${info.attempt}/${info.maxRetries})`
             );
           },
           onRetryResume: () => {
