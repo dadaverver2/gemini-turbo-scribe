@@ -234,6 +234,7 @@ describe("Cooldown retry helper", () => {
 
     let calls = 0;
     let notifiedWait = 0;
+    const ticks: number[] = [];
     const res = await withCooldownRetry(
       async () => {
         calls++;
@@ -241,15 +242,19 @@ describe("Cooldown retry helper", () => {
         return "ok";
       },
       {
-        cooldownSeconds: 0.01,
+        cooldownSeconds: 1,
         maxRetries: 1,
         onWaiting: (info) => {
           notifiedWait = info.waitSeconds;
+        },
+        onCountdown: (info) => {
+          ticks.push(info.remainingSeconds);
         }
       }
     );
     expect(res).toBe("ok");
     expect(calls).toBe(2);
     expect(notifiedWait).toBe(1);
+    expect(ticks.length).toBeGreaterThanOrEqual(1);
   });
 });
