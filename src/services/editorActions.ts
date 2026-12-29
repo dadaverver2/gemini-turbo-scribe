@@ -1,6 +1,24 @@
-import { App, Editor, Modal, Notice, Setting, TFile } from "obsidian";
+import { App, Editor, Modal, Notice, Setting, TFile, normalizePath } from "obsidian";
 import { GeminiTurboSettings } from "../types";
 import { MultiProviderClient } from "./llmProvider";
+
+const AUDIO_MIMES: Record<string, string> = {
+  mp3: "audio/mp3",
+  wav: "audio/wav",
+  m4a: "audio/mp4",
+  ogg: "audio/ogg",
+  webm: "audio/webm"
+};
+
+function arrayBufferToBase64(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf);
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
 
 export class EditorActionService {
   constructor(
@@ -59,7 +77,7 @@ export class EditorActionService {
 
     new RewritePromptModal(this.app, async (instruction) => {
       const settings = this.getSettings();
-      new Notice("Rewriting selection...");
+      new Notice("Generating rewrite preview...");
       const res = await this.client.generateContent({
         model: settings.models.fast,
         contents: [
@@ -74,10 +92,15 @@ export class EditorActionService {
         ],
         temperature: 0.3
       });
-      if (res.text.trim()) {
-        editor.replaceSelection(res.text.trim());
-        new Notice("Selection rewritten.");
+      const rewritten = res.text.trim();
+      if (!rewritten) {
+        new Notice("Empty rewrite returned.");
+        return;
       }
+      new RewriteDiffModal(this.app, selection, rewritten, () => {
+        editor.replaceSelection(rewritten);
+        new Notice("Selection rewritten.");
+      }).open();
     }).open();
   }
 
@@ -126,6 +149,53 @@ export class EditorActionService {
     });
     return res.text.replace(/^\n+/, "");
   }
+
+  async transcribeAudioFile(file: TFile): Promise<void> {
+    const settings = this.getSettings();
+    if (settings.provider !== "gemini") {
+      new Notice("Audio transcription requires Google Gemini as the active provider.");
+      return;
+    }
+    const mime = AUDIO_MIMES[file.extension.toLowerCase()];
+    if (!mime) {
+      new Notice(`Unsupported audio format: .${file.extension}`);
+      return;
+    }
+
+    new Notice(`Transcribing & summarizing ${file.basename}...`);
+    const buf = await this.app.vault.readBinary(file);
+    const res = await this.client.generateContent({
+      model: settings.models.chat,
+      contents: [
+        {
+          role: "user",
+          parts: [
+            { inlineData: { mimeType: mime, data: arrayBufferToBase64(buf) } },
+            {
+              text: "Transcribe this audio accurately and create a structured Markdown study note with: ## Summary, ## Key Points, and ## Full Transcript. Match the spoken language."
+            }
+          ]
+        }
+      ]
+    });
+
+    const output = res.text.trim();
+    if (!output) {
+      new Notice("Empty transcription returned.");
+      return;
+    }
+
+    const parent = file.parent?.path ? `${file.parent.path}/` : "";
+    const outPath = normalizePath(`${parent}${file.basename} - Transcript.md`);
+    const fullNote = `# ${file.basename}\n\n![[${file.path}]]\n\n${output}`;
+    const existing = this.app.vault.getAbstractFileByPath(outPath);
+    if (existing instanceof TFile) {
+      await this.app.vault.modify(existing, fullNote);
+    } else {
+      await this.app.vault.create(outPath, fullNote);
+    }
+    new Notice(`Created ${outPath}`);
+  }
 }
 
 class RewritePromptModal extends Modal {
@@ -137,7 +207,7 @@ class RewritePromptModal extends Modal {
 
   onOpen(): void {
     const { contentEl } = this;
-    contentEl.createEl("h3", { text: "Rewrite Selection" });
+    new Setting(contentEl).setName("Rewrite Selection").setHeading();
     new Setting(contentEl).setName("Instruction").addText((text) =>
       text
         .setValue(this.instruction)
@@ -147,12 +217,46 @@ class RewritePromptModal extends Modal {
     );
     new Setting(contentEl).addButton((btn) =>
       btn
-        .setButtonText("Rewrite")
+        .setButtonText("Preview Rewrite")
         .setCta()
         .onClick(async () => {
           this.close();
           await this.onSubmit(this.instruction);
         })
     );
+  }
+}
+
+class RewriteDiffModal extends Modal {
+  constructor(
+    app: App,
+    private before: string,
+    private after: string,
+    private onApply: () => void
+  ) {
+    super(app);
+  }
+
+  onOpen(): void {
+    const { contentEl } = this;
+    new Setting(contentEl).setName("Review Rewrite").setHeading();
+
+    const diffWrap = contentEl.createDiv({ cls: "gts-diff-wrap" });
+    diffWrap.createEl("div", { text: "Original", cls: "gts-diff-label" });
+    diffWrap.createEl("pre", { text: this.before, cls: "gts-diff-before" });
+    diffWrap.createEl("div", { text: "Rewritten", cls: "gts-diff-label" });
+    diffWrap.createEl("pre", { text: this.after, cls: "gts-diff-after" });
+
+    new Setting(contentEl)
+      .addButton((b) => b.setButtonText("Cancel").onClick(() => this.close()))
+      .addButton((b) =>
+        b
+          .setButtonText("Apply Rewrite")
+          .setCta()
+          .onClick(() => {
+            this.close();
+            this.onApply();
+          })
+      );
   }
 }
